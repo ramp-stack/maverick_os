@@ -2,7 +2,6 @@ use winit::event::{TouchPhase, WindowEvent};
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use crossfire::{spsc, AsyncRx, AsyncTx};
-use futures_timer::Delay;
 
 use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, MainThreadBound};
@@ -25,7 +24,7 @@ use objc2_avf_audio::{
     AVAudioSessionInterruptionTypeKey, AVAudioSessionInterruptionType,
 };
 use objc2_core_foundation::{CGPoint, CGRect};
-use objc2_quartz_core::{CADisplayLink, CATransaction};
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange, CATransaction};
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::rc::{Retained, Allocated, Weak};
 use objc2_ui_kit::{
@@ -380,6 +379,94 @@ impl Drop for AudioSession {
     }
 }
 
+/// Coalesces drawing requests onto the next refresh of this window's display.
+pub(crate) struct FrameClock {
+    target: Retained<FrameTarget>,
+    display: Retained<CADisplayLink>,
+}
+impl FrameClock {
+    pub(crate) fn new(window: &crate::Window) -> Self {
+        let mtm = MainThreadMarker::new().unwrap();
+        let target = FrameTarget::alloc(mtm).set_ivars(FrameState {
+            window: window.clone(), pending: Cell::new(false), time: Cell::new(None),
+        });
+        let target: Retained<FrameTarget> = unsafe {msg_send![super(target), init]};
+        let RawWindowHandle::UiKit(handle) = window.window_handle().unwrap().as_raw() else {
+            unreachable!()
+        };
+        let parent = unsafe {handle.ui_view.cast::<UIView>().as_ref()};
+        let screen = parent.window().map(|window| window.screen());
+        let maximum = screen.as_ref().map_or(60, |screen| screen.maximumFramesPerSecond()).max(1);
+        let display = screen.and_then(|screen| unsafe {
+            screen.displayLinkWithTarget_selector(&target, sel!(frame:))
+        }).unwrap_or_else(|| unsafe {
+            CADisplayLink::displayLinkWithTarget_selector(&target, sel!(frame:))
+        });
+        if objc2::available!(ios = 15.0) {
+            // The system can lower this preference for power or thermal constraints.
+            display.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum: (maximum as f32).min(60.0),
+                maximum: maximum as f32, preferred: maximum as f32,
+            });
+        } else {
+            #[allow(deprecated)]
+            display.setPreferredFramesPerSecond(maximum);
+        }
+        display.setPaused(true);
+        unsafe {display.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);}
+        Self {target, display}
+    }
+
+    pub(crate) fn request(&self) {
+        if !self.target.ivars().pending.replace(true) {self.display.setPaused(false);}
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.display.setPaused(true);
+        self.target.ivars().pending.set(false);
+        self.target.ivars().time.set(None);
+    }
+
+    pub(crate) fn time(&self) -> Instant {
+        self.target.ivars().time.take().unwrap_or_else(Instant::now)
+    }
+}
+impl Drop for FrameClock {
+    fn drop(&mut self) {self.display.invalidate();}
+}
+
+struct FrameState {
+    window: crate::Window,
+    pending: Cell<bool>,
+    time: Cell<Option<Instant>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = FrameState]
+    struct FrameTarget;
+
+    unsafe impl NSObjectProtocol for FrameTarget {}
+
+    impl FrameTarget {
+        #[unsafe(method(frame:))]
+        fn frame(&self, display: &CADisplayLink) {
+            display.setPaused(true);
+            if !self.ivars().pending.replace(false) {return}
+            let now = Instant::now();
+            // Core Animation and Instant are monotonic; translate only the short
+            // interval to the presentation deadline instead of assuming an epoch.
+            let until_frame = display.targetTimestamp() - CACurrentMediaTime();
+            let time = if until_frame.is_finite() && (0.0..=0.1).contains(&until_frame) {
+                now + Duration::from_secs_f64(until_frame)
+            } else {now};
+            self.ivars().time.set(Some(time));
+            self.ivars().window.request_redraw();
+        }
+    }
+);
+
 pub struct Events {
     touches: usize,
     samples: VecDeque<(Instant, (f32, f32))>,
@@ -465,10 +552,13 @@ impl Events {
                             let (time, first) = self.samples.front().unwrap();
                             let elapsed = now.duration_since(*time).as_secs_f32();
                             if elapsed >= 0.008 && self.dragged {
-                                self.velocity = (
+                                let velocity = (
                                     (first.0 - position.0) / elapsed, (first.1 - position.1) / elapsed
                                 );
-                                if self.velocity.0.hypot(self.velocity.1) >= 30.0 {
+                                let speed = velocity.0.hypot(velocity.1);
+                                if speed.is_finite() && speed >= 30.0 {
+                                    let scale = (8000.0 / speed).min(1.0);
+                                    self.velocity = (velocity.0 * scale, velocity.1 * scale);
                                     self.updated = Some(now);
                                 }
                             }
@@ -488,12 +578,12 @@ impl Events {
         Some(event)
     }
     pub fn suspend(&mut self) {self.reset_gesture();}
-    pub async fn next(&mut self) -> Input {
-        let Some(updated) = self.updated else {return std::future::pending().await};
-        let next = updated + Duration::from_millis(16);
-        Delay::new(next.saturating_duration_since(Instant::now())).await;
-        let now = Instant::now();
-        let elapsed = now.duration_since(updated).as_secs_f32();
+    pub async fn next(&mut self) -> Input {std::future::pending().await}
+    pub fn animating(&self) -> bool {self.updated.is_some()}
+    pub fn frame(&mut self, now: Instant) -> Option<Input> {
+        let elapsed = now.checked_duration_since(self.updated?)?.as_secs_f32();
+        if elapsed == 0.0 {return None;}
+        if elapsed > 0.25 {self.reset_gesture(); return None;}
         let damping = 2.0;
         let remaining = (self.velocity.0.hypot(self.velocity.1) / 5.0).ln() / damping;
         let decay = (-damping * elapsed.min(remaining)).exp();
@@ -501,9 +591,9 @@ impl Events {
         let delta = (self.velocity.0 * distance, self.velocity.1 * distance);
         self.velocity = (self.velocity.0 * decay, self.velocity.1 * decay);
         self.updated = (elapsed < remaining).then_some(now);
-        Input::Device(u64::MAX, DeviceInput::Mouse(
+        Some(Input::Device(u64::MAX, DeviceInput::Mouse(
             self.position, MouseState::Scroll(delta.0, delta.1)
-        ))
+        )))
     }
     fn reset_gesture(&mut self) {
         self.touches = 0;
@@ -512,7 +602,7 @@ impl Events {
         self.updated = None;
     }
     fn sample(&mut self, position: (f32, f32), now: Instant) {
-        self.dragged |= (position.0 - self.position.0).hypot(position.1 - self.position.1) >= 4.0;
+        self.dragged |= (position.0 - self.position.0).hypot(position.1 - self.position.1) > 8.0;
         self.samples.push_back((now, position));
         while self.samples.len() > 1
             && now.duration_since(self.samples.front().unwrap().0).as_secs_f32() > 0.1 {

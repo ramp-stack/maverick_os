@@ -14,6 +14,7 @@ use winit::platform::android::EventLoopBuilderExtAndroid;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Wake, Waker};
 use std::marker::PhantomData;
+use std::time::Instant;
 
 mod hardware;
 pub use hardware::{
@@ -47,6 +48,10 @@ pub trait Application: 'static {
     fn on_input(&mut self, input: Input);
     fn draw(&mut self) -> <Self::Renderer as Renderer>::Instructions;
     fn changed(&mut self) -> impl Future<Output = ()> {std::future::pending()}
+    /// Advance animation immediately before preparing a display frame.
+    /// Return true when the drawing instructions need to be refreshed.
+    fn frame(&mut self, _now: Instant) -> bool {false}
+    fn animating(&self) -> bool {false}
 }
 
 pub trait Renderer: 'static {
@@ -203,6 +208,8 @@ struct App<A: Application> {
     logical: LogicalWindow,
     keyboard_visible: bool,
     renderer: Option<A::Renderer>,
+    clock: hardware::FrameClock,
+    dirty: bool,
     redraw: bool,
     app: A,
 }
@@ -216,14 +223,14 @@ impl<A: Application> App<A> {
         let keyboard_visible = hardware.keyboard().visible();
         let app = A::new(hardware.clone(), logical.clone());
         let renderer = Some(A::Renderer::new(window.clone()));
+        let clock = hardware::FrameClock::new(&window);
         Self {
             hardware, launch, window, physical, logical, keyboard_visible, events,
-            renderer, redraw: false, app,
+            renderer, clock, dirty: true, redraw: false, app,
         }
     }
     async fn run(mut self, mut messages: UnboundedReceiver<Message>) {
-        self.update();
-        self.window.request_redraw();
+        self.request_frame();
         loop {
             if self.renderer.is_none() {
                 let Some(message) = messages.next().await else {return};
@@ -237,7 +244,7 @@ impl<A: Application> App<A> {
                 },
                 input = self.events.next().fuse() => self.input(input),
                 _ = self.app.changed().fuse() => {
-                    if self.update() {self.window.request_redraw();}
+                    self.request_frame();
                 },
             }
         }
@@ -246,6 +253,7 @@ impl<A: Application> App<A> {
         match message {
             Message::Suspended => {
                 self.events.suspend();
+                self.clock.cancel();
                 self.renderer = None;
                 self.redraw = false;
             }
@@ -255,13 +263,24 @@ impl<A: Application> App<A> {
                 self.logical = self.window.logical();
                 self.keyboard_visible = self.hardware.keyboard().visible();
                 self.app.on_input(Input::Resized(self.logical.clone()));
-                self.update();
-                self.window.request_redraw();
+                self.request_frame();
             }
             Message::Window(event, scale) => match event {
                 WindowEvent::RedrawRequested => {
-                    if self.geometry_changed() {self.update();}
+                    if self.renderer.is_none() {return}
+                    self.sync_geometry();
+                    let now = self.clock.time();
+                    if let Some(input) = self.events.frame(now) {
+                        self.app.on_input(input);
+                        self.dirty = true;
+                    }
+                    self.dirty |= self.app.frame(now);
+                    if self.dirty {self.update();}
                     self.draw();
+                    if self.events.animating() || self.app.animating() || (self.redraw
+                        && self.physical.width > 0 && self.physical.height > 0) {
+                        self.clock.request();
+                    }
                 }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged{..} => {
                     let physical = self.window.physical();
@@ -271,8 +290,8 @@ impl<A: Application> App<A> {
                         self.physical = physical;
                         if let Some(renderer) = &mut self.renderer {renderer.resize();}
                     }
-                    self.update();
-                    if self.renderer.is_some() {self.window.request_redraw();}
+                    self.sync_geometry();
+                    self.request_frame();
                 }
                 event => {
                     if let Some(input) = self.events.process(event, scale) {self.input(input);}
@@ -280,8 +299,8 @@ impl<A: Application> App<A> {
             }
             Message::Input(input) => self.input(input),
             Message::GeometryChanged => {
-                if self.geometry_changed() {self.update();}
-                if self.redraw {self.draw();}
+                self.sync_geometry();
+                if self.renderer.is_some() && (self.dirty || self.redraw) {self.clock.request();}
             }
         }
     }
@@ -295,7 +314,11 @@ impl<A: Application> App<A> {
             input => input,
         };
         self.app.on_input(input);
-        if self.update() {self.window.request_redraw();}
+        self.request_frame();
+    }
+    fn request_frame(&mut self) {
+        self.dirty = true;
+        if self.renderer.is_some() {self.clock.request();}
     }
     fn draw(&mut self) {
         let Some(renderer) = &mut self.renderer else {return};
@@ -304,16 +327,20 @@ impl<A: Application> App<A> {
             self.launch.dismiss();
         } else {self.redraw = true;}
     }
-    fn update(&mut self) -> bool {
+    fn sync_geometry(&mut self) {
         let logical = self.window.logical();
         let keyboard_visible = self.hardware.keyboard().visible();
         if logical != self.logical || keyboard_visible != self.keyboard_visible {
             self.logical = logical;
             self.keyboard_visible = keyboard_visible;
             self.app.on_input(Input::Resized(self.logical.clone()));
+            self.dirty = true;
         }
+    }
+    fn update(&mut self) {
+        self.sync_geometry();
         self.redraw |= self.renderer.as_mut().is_some_and(|renderer| renderer.update(self.app.draw()));
-        self.redraw
+        self.dirty = false;
     }
 
     fn geometry_changed(&self) -> bool {

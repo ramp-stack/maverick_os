@@ -62,6 +62,20 @@ impl Events {
 
     pub async fn next(&mut self) -> Input {self.hardware.next().await}
 
+    pub fn frame(&mut self, now: std::time::Instant) -> Option<Input> {
+        #[cfg(target_os = "ios")]
+        {self.hardware.frame(now)}
+        #[cfg(not(target_os = "ios"))]
+        {let _ = now; None}
+    }
+
+    pub fn animating(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {self.hardware.animating()}
+        #[cfg(not(target_os = "ios"))]
+        {false}
+    }
+
     pub fn suspend(&mut self) {
         self.scroll = None;
         self.touching = false;

@@ -17,6 +17,18 @@ mod ios;
 use ios::{Clipboard, Haptics, Share, DataPicker, Push, AudioSession};
 #[cfg(target_os = "ios")]
 pub use ios::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events, AppLinks};
+#[cfg(target_os = "ios")]
+pub(crate) use ios::FrameClock;
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) struct FrameClock(crate::Window);
+#[cfg(not(target_os = "ios"))]
+impl FrameClock {
+    pub fn new(window: &crate::Window) -> Self {Self(window.clone())}
+    pub fn request(&self) {self.0.request_redraw();}
+    pub fn cancel(&self) {}
+    pub fn time(&self) -> std::time::Instant {std::time::Instant::now()}
+}
 
 #[cfg(target_os = "macos")]
 mod macos;
