@@ -21,12 +21,12 @@ demo = ["dep:softbuffer", "dep:font8x8", "dep:futures-timer", "dep:ndk-sys"]
 [dependencies]
 log = {version = "0.4.27"}
 raw-window-handle = {version = "0.6.2"}
-winit = {package = "ramp-winit", version = "0.30.15", path = "../winit"}
+winit = {package = "ramp-winit", version = "0.30.15"}
 font8x8 = {version = "0.3.1", optional = true}
 serde = {version="1.0.219", features=["derive"]}
 hex = {version = "0.4.3"}
 rand = {version = "0.9.1", default-features = false, features = ["thread_rng"]}
-media = {package = "media2", version = "0.1.1", path = "../media"}
+media = {package = "media2", version = "0.1.1"}
 bytemuck = {version = "1.23"}
 cpal = {version = "0.16"}
 
@@ -82,7 +82,7 @@ objc2-quartz-core = {version = "0.3.2"}
 [target.'cfg(target_os = "android")'.dependencies]
 serde_json = {version = "1.0.140"}
 libc = {version = "0.2.172"}
-winit = {package = "ramp-winit", version = "0.30.15", path = "../winit", features = ["android-native-activity"]}
+winit = {package = "ramp-winit", version = "0.30.15", features = ["android-native-activity"]}
 ndk-sys = {version = "0.6", optional = true}
 tokio = {version = "1.45.1", features = ["io-util"]}
 android_logger = {version = "0.15.1"}

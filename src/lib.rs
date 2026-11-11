@@ -26,6 +26,8 @@ pub use hardware::{
 mod window;
 pub use window::{Window, PhysicalWindow, LogicalWindow};
 
+pub use hardware::AppLinks;
+
 pub mod inputs;
 use inputs::Input;
 
@@ -65,6 +67,7 @@ pub struct MaverickOS<A: Application> {
 impl<A: Application> MaverickOS<A> {
     #[cfg(target_os = "android")]
     pub fn start(app: AndroidApp) {
+        let _app_links = AppLinks::prepare();
         let events = EventLoop::<Output>::with_user_event().with_android_app(app).build().unwrap();
         let proxy = events.create_proxy();
         events.run_app(&mut Self {proxy, driver: None, application: PhantomData}).unwrap();
@@ -72,6 +75,7 @@ impl<A: Application> MaverickOS<A> {
 
     #[cfg(target_arch = "wasm32")]
     pub fn start() {
+        let _app_links = AppLinks::prepare();
         use winit::platform::web::EventLoopExtWebSys;
         let events = EventLoop::<Output>::with_user_event().build().unwrap();
         let proxy = events.create_proxy();
@@ -80,6 +84,7 @@ impl<A: Application> MaverickOS<A> {
 
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     pub fn start() {
+        let _app_links = AppLinks::prepare();
         let events = EventLoop::<Output>::with_user_event().build().unwrap();
         let proxy = events.create_proxy();
         events.run_app(&mut Self {proxy, driver: None, application: PhantomData}).unwrap();
@@ -323,4 +328,17 @@ struct EventWake {
 impl Wake for EventWake {
     fn wake(self: Arc<Self>) {self.wake_by_ref();}
     fn wake_by_ref(self: &Arc<Self>) {let _ = self.proxy.send_event(Output::Wake);}
+}
+
+/// Platform entry point for the binary companion of a Maverick library app.
+#[macro_export]
+macro_rules! binary {
+    ($library:ident) => {
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+        fn main() {$library::main()}
+        #[cfg(any(target_os = "ios", target_arch = "wasm32"))]
+        fn main() {$library::maverick_main()}
+        #[cfg(target_os = "android")]
+        fn main() {}
+    };
 }

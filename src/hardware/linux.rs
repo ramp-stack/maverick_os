@@ -611,3 +611,13 @@ impl Drop for CaptureInput {
         self.pipeline.set_state(gst::State::Null).unwrap();
     }
 }
+
+/// Platform app-link receiver. Incoming links are unavailable until implemented.
+pub struct AppLinks;
+impl AppLinks {
+    pub fn prepare() -> Self {Self}
+    pub fn available() -> bool {false}
+    pub fn listen(_receive: impl Fn(&str) -> bool + 'static) {
+        todo!("linux app-link delivery");
+    }
+}

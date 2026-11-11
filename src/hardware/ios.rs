@@ -4,7 +4,7 @@ use winit::keyboard::{Key, NamedKey};
 use crossfire::{spsc, AsyncRx, AsyncTx};
 use futures_timer::Delay;
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::{
     AnyThread, MainThreadOnly, MainThreadMarker, extern_class, extern_methods,
@@ -12,9 +12,9 @@ use objc2::{
 };
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_foundation::{
-    NSBundle, NSError,
+    NSBundle, NSError, NSUserActivity,
     NSString, NSArray, NSSet, NSData, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSNumber, NSValue, NSURL, NSDictionary, NSRunLoop, NSRunLoopCommonModes,
+    NSObjectProtocol, NSNumber, NSValue, NSURL, NSDictionary, NSMutableCopying, NSRunLoop, NSRunLoopCommonModes,
     NSObjectNSKeyValueObserverRegistration, NSKeyValueObservingOptions,
     NSKeyValueChangeOldKey, NSKeyValueChangeNewKey,
 };
@@ -33,6 +33,7 @@ use objc2_ui_kit::{
     UIViewController, UIViewAutoresizing, UIWindow, UIWindowScene, UISceneActivationState, UIScene,
     UIActivityViewController, UIResponder, UIDocumentPickerViewController,
     UIDocumentPickerDelegate, UIApplicationState, UIApplicationDidBecomeActiveNotification,
+    UIApplicationDidFinishLaunchingNotification,
     UIWindowDidBecomeKeyNotification, UIWindowDidBecomeVisibleNotification,
     UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
     UIAlertAction, UIAlertActionStyle, UIAlertController, UIAlertControllerStyle,
@@ -535,6 +536,21 @@ impl Drop for Events {
 pub struct Clipboard(Retained<UIPasteboard>);
 impl Clipboard {
     pub fn new() -> Self {Self(UIPasteboard::generalPasteboard())}
+
+    pub fn set_with_format(&self, data: &Data, format: &str, bytes: &[u8]) {
+        self.set(data);
+        unsafe {
+            let items = self.0.items();
+            let Some(item) = items.firstObject() else {return};
+            let item = item.mutableCopy();
+            item.setObject_forKey(&NSData::with_bytes(bytes), ProtocolObject::from_ref(&*NSString::from_str(format)));
+            self.0.setItems(&NSArray::<NSDictionary<NSString, AnyObject>>::from_slice(&[&item]));
+        }
+    }
+
+    pub fn format(&self, format: &str) -> Option<Vec<u8>> {
+        self.0.dataForPasteboardType(&NSString::from_str(format)).map(|data| data.to_vec())
+    }
 
     pub fn get(&self) -> Option<Data> {
         unsafe {
@@ -1371,3 +1387,160 @@ define_class!(
         }
     }
 );
+
+struct LinkIvars {
+    previous: Option<Retained<AnyObject>>,
+    receive: RefCell<Option<Rc<dyn Fn(&str) -> bool>>>,
+    pending: RefCell<VecDeque<String>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "MaverickLinkDelegate"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = LinkIvars]
+    struct MaverickLinkDelegate;
+
+    unsafe impl NSObjectProtocol for MaverickLinkDelegate {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, selector: Sel) -> bool {
+            let responds: bool = unsafe {msg_send![super(self), respondsToSelector: selector]};
+            responds || self.ivars().previous.as_ref().is_some_and(|previous| {
+                unsafe {msg_send![previous, respondsToSelector: selector]}
+            })
+        }
+    }
+    unsafe impl UIApplicationDelegate for MaverickLinkDelegate {}
+
+    impl MaverickLinkDelegate {
+        // Discover this bridge through any forwarding delegates installed above it.
+        #[unsafe(method_id(maverickAppLinksDelegate))]
+        fn app_links_delegate(&self) -> Option<Retained<MaverickLinkDelegate>> {
+            unsafe {Retained::retain(NonNull::from(self).as_ptr())}
+        }
+
+        #[unsafe(method_id(forwardingTargetForSelector:))]
+        fn forwarding_target(&self, _selector: Sel) -> Option<Retained<AnyObject>> {
+            self.ivars().previous.clone()
+        }
+
+        #[unsafe(method(application:openURL:options:))]
+        fn open_url(&self, app: &UIApplication, url: &NSURL, options: &NSDictionary<NSString, AnyObject>) -> bool {
+            if self.accept_url(url) {true}
+            else if let Some(previous) = self.ivars().previous.as_ref() {
+                let responds: bool = unsafe {msg_send![previous, respondsToSelector:
+                    objc2::sel!(application:openURL:options:)]};
+                responds && unsafe {msg_send![previous, application: app, openURL: url, options: options]}
+            } else {false}
+        }
+
+        #[unsafe(method(application:continueUserActivity:restorationHandler:))]
+        fn continue_activity(&self, app: &UIApplication, activity: &NSUserActivity,
+            restoration: &DynBlock<dyn Fn(*mut NSArray)>) -> bool {
+            if activity.activityType().to_string() == "NSUserActivityTypeBrowsingWeb"
+                && activity.webpageURL().is_some_and(|url| self.accept_url(&url)) {
+                true
+            } else if let Some(previous) = self.ivars().previous.as_ref() {
+                let responds: bool = unsafe {msg_send![previous, respondsToSelector:
+                    objc2::sel!(application:continueUserActivity:restorationHandler:)]};
+                responds && unsafe {msg_send![previous, application: app,
+                    continueUserActivity: activity, restorationHandler: restoration]}
+            } else {false}
+        }
+    }
+);
+
+impl MaverickLinkDelegate {
+    fn accept_url(&self, url: &NSURL) -> bool {
+        let Some(url) = url.absoluteString() else {return false};
+        let url = url.to_string();
+        let receive = self.ivars().receive.borrow().clone();
+        if let Some(receive) = receive {return receive(&url);}
+        // UIKit can deliver the launch URL before the application instance exists.
+        // Validation remains the application's responsibility when it attaches.
+        let mut pending = self.ivars().pending.borrow_mut();
+        if pending.len() == 16 {return false;}
+        pending.push_back(url);
+        true
+    }
+
+    fn listen(&self, receive: Rc<dyn Fn(&str) -> bool>) {
+        *self.ivars().receive.borrow_mut() = Some(receive.clone());
+        let pending = std::mem::take(&mut *self.ivars().pending.borrow_mut());
+        for url in pending {receive(&url);}
+    }
+}
+
+/// Owns the iOS launch observer and forwarding delegate for one runtime.
+/// Keep this guard alive until the event loop returns; no global app state is used.
+pub struct AppLinks {
+    observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    delegate: Rc<RefCell<Option<Retained<MaverickLinkDelegate>>>>,
+}
+
+impl AppLinks {
+    pub fn available() -> bool {true}
+
+    /// Observe launch before starting Maverick OS, without creating UIApplication.
+    /// Incoming URLs wait in the native bridge until the app calls `listen`.
+    pub fn prepare() -> Self {
+        MainThreadMarker::new().expect("App links must be prepared on the main thread");
+        let delegate = Rc::new(RefCell::new(None));
+        let slot = delegate.clone();
+        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            let mtm = MainThreadMarker::new().expect("UIKit launch must run on the main thread");
+            let app = UIApplication::sharedApplication(mtm);
+            let previous: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
+            let bridge = MaverickLinkDelegate::alloc(mtm).set_ivars(LinkIvars {
+                previous, receive: RefCell::new(None), pending: RefCell::new(VecDeque::new()),
+            });
+            let bridge: Retained<MaverickLinkDelegate> = unsafe {msg_send![super(bridge), init]};
+            unsafe {app.setDelegate(Some(ProtocolObject::from_ref(&*bridge)));}
+            *slot.borrow_mut() = Some(bridge.clone());
+
+            let notification = unsafe {notification.as_ref()};
+            if let Some(info) = notification.userInfo() {
+                let key = NSString::from_str("UIApplicationLaunchOptionsURLKey");
+                if let Some(value) = info.objectForKey(&key) {
+                    if let Some(url) = value.downcast_ref::<NSURL>() {bridge.accept_url(url);}
+                }
+            }
+        });
+        let observer = unsafe {NSNotificationCenter::defaultCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(UIApplicationDidFinishLaunchingNotification), None, None, &block)};
+        Self {observer, delegate}
+    }
+
+    /// Attach an instance-owned receiver after launch, typically from the app's UI
+    /// constructor. A closure may capture a clone of the app's invitation inbox.
+    /// The callback runs on the main thread; keep it brief and do not panic.
+    /// Return false to forward a live URL to the previous application delegate.
+    pub fn listen(receive: impl Fn(&str) -> bool + 'static) {
+        let mtm = MainThreadMarker::new().expect("App links must be attached on the main thread");
+        let app = UIApplication::sharedApplication(mtm);
+        let current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
+        let current = current.expect("Prepare app links before starting Maverick OS");
+        let responds: bool = unsafe {msg_send![&current, respondsToSelector:
+            objc2::sel!(maverickAppLinksDelegate)]};
+        assert!(responds, "Prepare app links before starting Maverick OS");
+        let delegate: Retained<MaverickLinkDelegate> = unsafe {msg_send![&current, maverickAppLinksDelegate]};
+        delegate.listen(Rc::new(receive));
+    }
+}
+
+impl Drop for AppLinks {
+    fn drop(&mut self) {
+        unsafe {NSNotificationCenter::defaultCenter().removeObserver(AsRef::<AnyObject>::as_ref(&*self.observer));}
+        let Some(delegate) = self.delegate.borrow_mut().take() else {return};
+        delegate.ivars().receive.borrow_mut().take();
+        let app = UIApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        let current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
+        if current.as_ref().is_some_and(|current| {
+            std::ptr::addr_eq(Retained::as_ptr(current), Retained::as_ptr(&delegate))
+        }) {
+            let previous = delegate.ivars().previous.as_deref();
+            unsafe {let _: () = msg_send![&app, setDelegate: previous];}
+        }
+    }
+}

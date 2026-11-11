@@ -134,6 +134,18 @@ pub struct Clipboard;
 impl Clipboard {
     pub fn new() -> Self {Self}
 
+    pub fn set_with_format(&self, data: &Data, format: &str, bytes: &[u8]) {
+        self.set(data);
+        let pb = NSPasteboard::generalPasteboard();
+        if !pb.setData_forType(Some(&NSData::with_bytes(bytes)), &NSString::from_str(format)) {
+            log::error!("clipboard format write failed");
+        }
+    }
+
+    pub fn format(&self, format: &str) -> Option<Vec<u8>> {
+        NSPasteboard::generalPasteboard().dataForType(&NSString::from_str(format)).map(|data| data.to_vec())
+    }
+
     pub fn set(&self, data: &Data) {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
@@ -869,5 +881,15 @@ impl _Push {
 
     extern "C-unwind" fn failed(_delegate: &AnyObject, _selector: Sel, _app: &NSApplication, _error: &NSError) {
         PUSH.with(|push| push.as_ref().unwrap().destination.send_replace(None));
+    }
+}
+
+/// Platform app-link receiver. Incoming links are unavailable until implemented.
+pub struct AppLinks;
+impl AppLinks {
+    pub fn prepare() -> Self {Self}
+    pub fn available() -> bool {false}
+    pub fn listen(_receive: impl Fn(&str) -> bool + 'static) {
+        todo!("macos app-link delivery");
     }
 }

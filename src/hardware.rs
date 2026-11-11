@@ -16,14 +16,14 @@ mod ios;
 #[cfg(target_os = "ios")]
 use ios::{Clipboard, Haptics, Share, DataPicker, Push, AudioSession};
 #[cfg(target_os = "ios")]
-pub use ios::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events};
+pub use ios::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events, AppLinks};
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 use macos::{Clipboard, Haptics, Share, DataPicker, Push, AudioSession};
 #[cfg(target_os = "macos")]
-pub use macos::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events};
+pub use macos::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events, AppLinks};
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod apple;
@@ -38,7 +38,7 @@ use linux::{
     ApplicationSupport, CaptureHub, Logger, MediaCommands,
 };
 #[cfg(target_os = "linux")]
-pub use linux::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events};
+pub use linux::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events, AppLinks};
 
 #[cfg(target_os = "android")]
 mod android;
@@ -48,7 +48,7 @@ use android::{
     ApplicationSupport, CaptureHub, Logger, MediaCommands,
 };
 #[cfg(target_os = "android")]
-pub use android::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events};
+pub use android::{SafeArea, LaunchScreen, KeyboardInset, Keyboard, Events, AppLinks};
 
 mod capture;
 pub use capture::{Camera, Microphone, Capture};
@@ -124,6 +124,13 @@ impl Hardware {
     pub fn start_capture(&self) -> Result<Capture, String> {
         self.0.capture.get_or_init(|| CaptureHub::new(self)).capture(self)
     }
+    /// Unsupported platforms report false without invoking their unfinished receiver.
+    pub fn listen_app_links(&self, receive: Rc<dyn Fn(&str) -> bool>) -> bool {
+        if !AppLinks::available() {return false;}
+        AppLinks::listen(move |url| receive(url));
+        true
+    }
+
     pub fn trigger_haptic(&self) {self.0.haptics.get_or_init(Haptics::new).trigger()}
 
     pub fn pick<T: Pickable>(&self) -> Picked<T> {
@@ -133,6 +140,19 @@ impl Hardware {
     pub fn share(&self, data: &Data) {self.0.share.get_or_init(Share::new).share(data);}
     pub fn set_clipboard(&self, data: &Data) {self.0.clipboard.get_or_init(Clipboard::new).set(data)}
     pub fn get_clipboard(&self) -> Option<Data> {self.0.clipboard.get_or_init(Clipboard::new).get()}
+    /// Unsupported platforms retain the standard representation.
+    pub fn set_clipboard_with_format(&self, data: &Data, format: &str, bytes: &[u8]) {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        self.0.clipboard.get_or_init(Clipboard::new).set_with_format(data, format, bytes);
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {let _ = (format, bytes); self.set_clipboard(data);}
+    }
+    pub fn clipboard_format(&self, format: &str) -> Option<Vec<u8>> {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {self.0.clipboard.get_or_init(Clipboard::new).format(format)}
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {let _ = format; None}
+    }
     pub fn set_cache(&self, key: &str, data: &Data) -> Result<(), String> {self.0.cache.set(key, data)}
     pub fn get_cache(&self, key: &str) -> Option<Data> {self.0.cache.get(key)}
 }

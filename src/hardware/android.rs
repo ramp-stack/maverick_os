@@ -737,3 +737,13 @@ impl Bridge {
         } else {Ok(Data::File(path))}
     }
 }
+
+/// Platform app-link receiver. Incoming links are unavailable until implemented.
+pub struct AppLinks;
+impl AppLinks {
+    pub fn prepare() -> Self {Self}
+    pub fn available() -> bool {false}
+    pub fn listen(_receive: impl Fn(&str) -> bool + 'static) {
+        todo!("android app-link delivery");
+    }
+}

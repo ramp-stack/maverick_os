@@ -511,3 +511,20 @@ if it fails. `get_cache(key)` returns `Option<Data>`: missing or unreadable entr
 with read and decoding failures logged internally. Existing SQLite busy handling waits for transient
 locks. `set_cache` still returns write and media export errors. RAMP replaces an unavailable or invalid
 saved AIR secret with a newly generated one and attempts to save it for the next launch.
+
+### App links
+
+`MaverickOS::start()` owns early app-link registration and keeps its guard alive
+for the runtime. Apps attach a URL receiver through `Hardware::listen_app_links`;
+Prism and Ramp expose the same capability to CHK. The callback validates each URL,
+returns whether it accepts it, and must be brief and not panic. iOS queues initial
+URLs until the app's receiver attaches.
+
+The iOS implementation lives in `src/hardware/ios.rs` and preserves the previous
+application delegate, including push registration. Live rejected URLs and user
+activities fall back to that delegate. Apps still supply URL schemes, Associated
+Domains entitlements, and hosted association files.
+
+macOS, Linux, and Android have explicit TODO receivers. Their hardware capability
+returns `false` without calling the unfinished receiver, so regular app startup,
+sharing, and manual invitation entry remain usable.
