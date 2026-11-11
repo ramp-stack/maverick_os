@@ -8,7 +8,7 @@ use block2::{DynBlock, RcBlock};
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::{
     AnyThread, MainThreadOnly, MainThreadMarker, extern_class, extern_methods,
-    define_class, msg_send, sel, DefinedClass, Message
+    define_class, msg_send, sel, ClassType, DefinedClass, Message
 };
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_foundation::{
@@ -31,9 +31,10 @@ use objc2::rc::{Retained, Allocated, Weak};
 use objc2_ui_kit::{
     UIPasteboard, UIApplication, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UIImage,
     UIViewController, UIViewAutoresizing, UIWindow, UIWindowScene, UISceneActivationState, UIScene,
+    UISceneDelegate, UIWindowSceneDelegate, UISceneSession, UISceneConnectionOptions, UIOpenURLContext,
     UIActivityViewController, UIResponder, UIDocumentPickerViewController,
     UIDocumentPickerDelegate, UIApplicationState, UIApplicationDidBecomeActiveNotification,
-    UIApplicationDidFinishLaunchingNotification,
+    UIApplicationDidFinishLaunchingNotification, UISceneDidActivateNotification,
     UIWindowDidBecomeKeyNotification, UIWindowDidBecomeVisibleNotification,
     UIViewControllerTransitionCoordinator, UIViewControllerTransitionCoordinatorContext,
     UIAlertAction, UIAlertActionStyle, UIAlertController, UIAlertControllerStyle,
@@ -764,7 +765,8 @@ impl DataPicker {
             unsafe { msg_send![super(delegate), init] };
         let center = NSNotificationCenter::defaultCenter();
         for name in unsafe {[
-            UIApplicationDidBecomeActiveNotification, UIWindowDidBecomeKeyNotification,
+            UIApplicationDidBecomeActiveNotification, UISceneDidActivateNotification,
+            UIWindowDidBecomeKeyNotification,
             UIWindowDidBecomeVisibleNotification,
         ]} {
             unsafe {
@@ -1437,8 +1439,7 @@ define_class!(
         #[unsafe(method(application:continueUserActivity:restorationHandler:))]
         fn continue_activity(&self, app: &UIApplication, activity: &NSUserActivity,
             restoration: &DynBlock<dyn Fn(*mut NSArray)>) -> bool {
-            if activity.activityType().to_string() == "NSUserActivityTypeBrowsingWeb"
-                && activity.webpageURL().is_some_and(|url| self.accept_url(&url)) {
+            if self.accept_activity(activity) {
                 true
             } else if let Some(previous) = self.ivars().previous.as_ref() {
                 let responds: bool = unsafe {msg_send![previous, respondsToSelector:
@@ -1451,6 +1452,21 @@ define_class!(
 );
 
 impl MaverickLinkDelegate {
+    fn current(mtm: MainThreadMarker) -> Option<Retained<Self>> {
+        let app = UIApplication::sharedApplication(mtm);
+        let current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
+        let current = current?;
+        let responds: bool = unsafe {msg_send![&current, respondsToSelector:
+            objc2::sel!(maverickAppLinksDelegate)]};
+        if !responds {return None;}
+        unsafe {msg_send![&current, maverickAppLinksDelegate]}
+    }
+
+    fn accept_activity(&self, activity: &NSUserActivity) -> bool {
+        activity.activityType().to_string() == "NSUserActivityTypeBrowsingWeb"
+            && activity.webpageURL().is_some_and(|url| self.accept_url(&url))
+    }
+
     fn accept_url(&self, url: &NSURL) -> bool {
         let Some(url) = url.absoluteString() else {return false};
         let url = url.to_string();
@@ -1471,6 +1487,49 @@ impl MaverickLinkDelegate {
     }
 }
 
+// UIKit owns this delegate for each configured scene. Winit observes the scene's
+// connection and lifecycle notifications and owns its window/rendering state.
+// Invitations continue through the runtime-owned app-link bridge, including
+// while the application is still being constructed after a cold launch.
+define_class!(
+    #[unsafe(super(UIResponder, NSObject))]
+    #[name = "MaverickSceneDelegate"]
+    #[thread_kind = MainThreadOnly]
+    struct MaverickSceneDelegate;
+
+    unsafe impl NSObjectProtocol for MaverickSceneDelegate {}
+    unsafe impl UIWindowSceneDelegate for MaverickSceneDelegate {}
+    unsafe impl UISceneDelegate for MaverickSceneDelegate {
+        #[unsafe(method(scene:willConnectToSession:options:))]
+        fn connect(&self, _scene: &UIScene, _session: &UISceneSession,
+            options: &UISceneConnectionOptions) {
+            let Some(bridge) = MaverickLinkDelegate::current(self.mtm()) else {return};
+            // An ordinary launch may supply nil despite UIKit's nonnull headers.
+            let contexts: Option<Retained<NSSet<UIOpenURLContext>>> = unsafe {msg_send![options, URLContexts]};
+            let activities: Option<Retained<NSSet<NSUserActivity>>> = unsafe {msg_send![options, userActivities]};
+            if let Some(contexts) = contexts {
+                for context in contexts {bridge.accept_url(&context.URL());}
+            }
+            if let Some(activities) = activities {
+                for activity in activities {bridge.accept_activity(&activity);}
+            }
+        }
+
+        #[unsafe(method(scene:openURLContexts:))]
+        fn open_urls(&self, _scene: &UIScene, contexts: &NSSet<UIOpenURLContext>) {
+            let Some(bridge) = MaverickLinkDelegate::current(self.mtm()) else {return};
+            for context in contexts {bridge.accept_url(&context.URL());}
+        }
+
+        #[unsafe(method(scene:continueUserActivity:))]
+        fn continue_activity(&self, _scene: &UIScene, activity: &NSUserActivity) {
+            if let Some(bridge) = MaverickLinkDelegate::current(self.mtm()) {
+                bridge.accept_activity(activity);
+            }
+        }
+    }
+);
+
 /// Owns the iOS launch observer and forwarding delegate for one runtime.
 /// Keep this guard alive until the event loop returns; no global app state is used.
 pub struct AppLinks {
@@ -1485,6 +1544,9 @@ impl AppLinks {
     /// Incoming URLs wait in the native bridge until the app calls `listen`.
     pub fn prepare() -> Self {
         MainThreadMarker::new().expect("App links must be prepared on the main thread");
+        // Info.plist names this Objective-C class. Register it before UIKit reads
+        // the scene configuration; no UIApplication instance is created here.
+        let _ = MaverickSceneDelegate::class();
         let delegate = Rc::new(RefCell::new(None));
         let slot = delegate.clone();
         let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
@@ -1518,13 +1580,8 @@ impl AppLinks {
     /// Return false to forward a live URL to the previous application delegate.
     pub fn listen(receive: impl Fn(&str) -> bool + 'static) {
         let mtm = MainThreadMarker::new().expect("App links must be attached on the main thread");
-        let app = UIApplication::sharedApplication(mtm);
-        let current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
-        let current = current.expect("Prepare app links before starting Maverick OS");
-        let responds: bool = unsafe {msg_send![&current, respondsToSelector:
-            objc2::sel!(maverickAppLinksDelegate)]};
-        assert!(responds, "Prepare app links before starting Maverick OS");
-        let delegate: Retained<MaverickLinkDelegate> = unsafe {msg_send![&current, maverickAppLinksDelegate]};
+        let delegate = MaverickLinkDelegate::current(mtm)
+            .expect("Prepare app links before starting Maverick OS");
         delegate.listen(Rc::new(receive));
     }
 }
