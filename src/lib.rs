@@ -21,7 +21,7 @@ pub use hardware::{
     Hardware, Camera, Microphone, Capture, Keyboard, PickResult, Pickable, Picked, Cancled, Media, Data,
     Image, ImageFormat, Pixel, Sample, Visual, Video, VideoFrame, Audio, AudioFrame, Sound,
     MediaFrame, Cursor, Encoder, Decoder, Tracks, Format,
-    Frame, PlaybackMode, Player, Speaker, Playback, PushDestination, PushToken, Notify,
+    Frame, PlaybackMode, Player, Speaker, Playback, PushDestination, PushToken, Notify, Model, ModelLoader,
 };
 
 mod window;

@@ -71,6 +71,9 @@ pub use picker::{Cancled, PickResult, Pickable, Picked, Visual};
 mod cache;
 pub use cache::Cache;
 
+mod model;
+pub use model::{Model, ModelLoader};
+
 mod speaker;
 pub use speaker::Speaker;
 
@@ -111,7 +114,7 @@ impl Hardware {
         let cache = Cache::new(&app_support.join("CACHE")).unwrap();
         Runtime::start(cache.clone());
         Self(Rc::new(_Hardware {
-            device_id, cache, clipboard: OnceCell::new(), capture: OnceCell::new(),
+            device_id, cache, model_directory: app_support.join("Models"), clipboard: OnceCell::new(), capture: OnceCell::new(),
             keyboard, haptics: OnceCell::new(), share: OnceCell::new(),
             picker: OnceCell::new(),
         }), proxy)
@@ -126,6 +129,14 @@ impl Hardware {
 
     /// Returns the shared native keyboard capability without showing it.
     pub fn keyboard(&self) -> Keyboard {self.0.keyboard.clone()}
+
+    /// Native model loading is optional; the returned handle can be used on a worker.
+    pub fn model_loader(&self) -> Option<ModelLoader> {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        {Some(ModelLoader::new(self.0.model_directory.clone()))}
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        {None}
+    }
 
     pub fn start_camera(&self) -> Result<Camera, String> {
         self.0.capture.get_or_init(|| CaptureHub::new(self)).camera(self)
@@ -171,6 +182,7 @@ impl Hardware {
 
 struct _Hardware {
     device_id: String,
+    model_directory: PathBuf,
     clipboard: OnceCell<Clipboard>,
     capture: OnceCell<CaptureHub>,
     keyboard: Keyboard,

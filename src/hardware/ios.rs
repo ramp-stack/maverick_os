@@ -40,6 +40,7 @@ use objc2_ui_kit::{
     UIAdaptivePresentationControllerDelegate, UIPresentationController,
     UITextView, UITextViewDelegate, UIScrollView, UIScrollViewDelegate, UITextInput, NSTextContainer,
     UITextAutocorrectionType, UITextSpellCheckingType, UIColor, UIEvent,
+    UIGestureRecognizer, UIGestureRecognizerDelegate, UITouch,
     UIScrollViewKeyboardDismissMode, UIScrollViewContentInsetAdjustmentBehavior,
     NSObjectUIAccessibility, NSValueUIGeometryExtensions,
     UIKeyboardDidShowNotification, UIKeyboardDidHideNotification, UIKeyboardDidChangeFrameNotification,
@@ -1288,6 +1289,18 @@ define_class!(
     struct KeyboardView;
 
     unsafe impl NSObjectProtocol for KeyboardView {}
+    unsafe impl UIGestureRecognizerDelegate for KeyboardView {
+        #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
+        fn receive_touch(&self, gesture: &UIGestureRecognizer, touch: &UITouch) -> bool {
+            // A drag beginning in an editor belongs to its scrolling or selection,
+            // including when the text is already at the edge of its viewport.
+            self.ivars().active.get()
+                && std::iter::successors(touch.view(), |view| view.superview()).all(|view| {
+                    !view.downcast_ref::<UITextView>().is_some_and(UITextView::isEditable)
+                })
+                && unsafe {msg_send![super(self), gestureRecognizer: gesture, shouldReceiveTouch: touch]}
+        }
+    }
     unsafe impl UIScrollViewDelegate for KeyboardView {
         #[unsafe(method(scrollViewDidScroll:))]
         fn scrolled(&self, _view: &UIScrollView) {
@@ -1505,12 +1518,6 @@ define_class!(
     unsafe impl UIApplicationDelegate for MaverickLinkDelegate {}
 
     impl MaverickLinkDelegate {
-        // Discover this bridge through any forwarding delegates installed above it.
-        #[unsafe(method_id(maverickAppLinksDelegate))]
-        fn app_links_delegate(&self) -> Option<Retained<MaverickLinkDelegate>> {
-            unsafe {Retained::retain(NonNull::from(self).as_ptr())}
-        }
-
         #[unsafe(method_id(forwardingTargetForSelector:))]
         fn forwarding_target(&self, _selector: Sel) -> Option<Retained<AnyObject>> {
             self.ivars().previous.clone()
@@ -1544,12 +1551,14 @@ define_class!(
 impl MaverickLinkDelegate {
     fn current(mtm: MainThreadMarker) -> Option<Retained<Self>> {
         let app = UIApplication::sharedApplication(mtm);
-        let current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
-        let current = current?;
-        let responds: bool = unsafe {msg_send![&current, respondsToSelector:
-            objc2::sel!(maverickAppLinksDelegate)]};
-        if !responds {return None;}
-        unsafe {msg_send![&current, maverickAppLinksDelegate]}
+        let mut current: Option<Retained<AnyObject>> = unsafe {msg_send![&app, delegate]};
+        // objc2 validates methods before Objective-C forwarding can run. Walk
+        // our push wrappers directly instead of messaging a forwarded selector.
+        while let Some(delegate) = current {
+            if let Some(bridge) = delegate.downcast_ref::<Self>() {return Some(bridge.retain());}
+            current = delegate.downcast_ref::<PushDelegate>()?.ivars().previous.clone();
+        }
+        None
     }
 
     fn accept_activity(&self, activity: &NSUserActivity) -> bool {

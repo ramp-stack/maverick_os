@@ -21,7 +21,7 @@ demo = ["dep:softbuffer", "dep:font8x8", "dep:futures-timer", "dep:ndk-sys"]
 [dependencies]
 log = {version = "0.4.27"}
 raw-window-handle = {version = "0.6.2"}
-winit = {package = "ramp-winit", version = "0.30.15"}
+winit = {package = "ramp-winit", path = "../winit", version = "0.30.15"}
 font8x8 = {version = "0.3.1", optional = true}
 serde = {version="1.0.219", features=["derive"]}
 hex = {version = "0.4.3"}
@@ -62,6 +62,8 @@ objc2-core-foundation = {version = "0.3.1"}
 objc2-core-media = {version = "0.3.1"}
 objc2-foundation = {version = "0.3.1"}
 objc2-core-video = {version = "0.3.1"}
+objc2-core-ml = {version = "0.3.2"}
+sha2 = "0.10"
 dispatch2 = {version = "0.3.0"}
 objc2-uniform-type-identifiers = {version = "0.3.2"}
 objc2-photos-ui = {version = "0.3.2"}
@@ -82,7 +84,7 @@ objc2-quartz-core = {version = "0.3.2"}
 [target.'cfg(target_os = "android")'.dependencies]
 serde_json = {version = "1.0.140"}
 libc = {version = "0.2.172"}
-winit = {package = "ramp-winit", version = "0.30.15", features = ["android-native-activity"]}
+winit = {package = "ramp-winit", path = "../winit", version = "0.30.15", features = ["android-native-activity"]}
 ndk-sys = {version = "0.6", optional = true}
 tokio = {version = "1.45.1", features = ["io-util"]}
 android_logger = {version = "0.15.1"}
