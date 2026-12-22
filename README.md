@@ -124,6 +124,32 @@ let audio = hardware.pick::<Audio>().get().await?;
 let visuals = hardware.pick::<Vec<Visual>>().get().await?;
 ```
 
+Device contacts use the same queued hardware picker. Check `hardware.contacts_available()`
+before offering an import action, then call `hardware.pick::<Vec<DeviceContact>>()` for
+multiple contacts or `hardware.pick::<DeviceContact>()` for one. iOS presents the system
+contact picker; macOS, Linux, and Android currently report this capability unavailable.
+Cancelling or dropping the selection follows the same lifetime rules as the other pickers.
+
+To import all accessible contacts, call `hardware.all_contacts().await` in response
+to the user's import action. This returns `Result<Vec<DeviceContact>, String>` and
+requests iOS Contacts access only when called. Availability checks and hardware
+construction do not request permission. The app must supply `NSContactsUsageDescription`
+in its iOS Info.plist. Both full and limited access are accepted: limited access
+returns the contacts the user has allowed the app to read. iOS remembers the access
+choice; denied or restricted access returns an actionable error. Contact enumeration
+runs off the UI thread. Fetch and conversion failures return an error without a partial batch.
+
+`DeviceContact` contains a native `identifier`, display `name`, optional `image`, labeled
+`phones`, `emails`, and formatted `addresses`, an optional `(day, month)` birthday, and
+labeled `details` such as last name, company, and job title. The picker returns selected snapshots
+without requesting address-book permission; `all_contacts()` enumerates the store after
+authorization. Neither path reads the separately entitled native Notes field.
+Applications own persistence, deduplication, and edits to their imported copies.
+
+Native `Pickable` implementations convert `Vec<PickItem>` through `from_items`;
+`PickItem` distinguishes ordinary `Data` from a `DeviceContact`. Contacts are not a
+clipboard or cache `Data` variant.
+
 `Audio::player()`, `Video::player()`, and `Media::player()` create a core `media::Player` with its
 own clock and cursor attached to the original timeline. Maverick re-exports this owned core player;
 it does not add a shared wrapper. Fresh players begin paused. Keep hardware and the capture handle
@@ -346,10 +372,18 @@ running to deliver native callbacks and retries. Unchanged or unavailable destin
 pending. Existing application delegates continue receiving callbacks.
 
 APNs registration requires a bundled, correctly signed app with the Push Notifications capability.
-The notification server must supply its app's APNs topic, environment, and credentials. This API
-does not request permission to display notifications or expose permission status; notification
-presentation and RAMP's server registration will be added separately. Neither identifier is
-exposed through Prism.
+The notification server must supply its app's APNs topic, environment, and credentials. Apple
+registration requests alert, sound, and badge authorization. Local background notifications set
+the badge to 1; remote alerts must include their own `aps.badge` value in the server payload.
+The app cannot supply that value while suspended or terminated. Neither identifier is exposed
+through Prism.
+
+`hardware.notifier().clear()` removes delivered notifications and clears the app-icon badge on
+Apple platforms. Android cancels the app's notifications; launcher badge behavior follows the OS.
+Linux clearing is not implemented yet. Clearing does not cancel scheduled notification requests
+or change application read/unread state. RAMP invokes it on startup, resume, and foreground focus.
+Maverick forwards runtime resume events as `Input::Resumed` before rebuilding the renderer;
+applications must not rely on `WindowFocused(true)` to detect every return from the background.
 
 ## Building
 

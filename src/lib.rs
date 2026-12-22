@@ -18,7 +18,8 @@ use std::time::Instant;
 
 mod hardware;
 pub use hardware::{
-    Hardware, Camera, Microphone, Capture, Keyboard, PickResult, Pickable, Picked, Cancled, Media, Data,
+    Hardware, Camera, Microphone, Capture, Keyboard, PickItem, PickResult, Pickable, Picked, Cancled,
+    Media, Data, DeviceContact,
     Image, ImageFormat, Pixel, Sample, Visual, Video, VideoFrame, Audio, AudioFrame, Sound,
     MediaFrame, Cursor, Encoder, Decoder, Tracks, Format,
     Frame, PlaybackMode, Player, Speaker, Playback, PushDestination, PushToken, Notify, Model, ModelLoader,
@@ -258,6 +259,7 @@ impl<A: Application> App<A> {
                 self.redraw = false;
             }
             Message::Resumed => {
+                self.app.on_input(Input::Resumed);
                 self.renderer = Some(A::Renderer::new(self.window.clone()));
                 self.physical = self.window.physical();
                 self.logical = self.window.logical();

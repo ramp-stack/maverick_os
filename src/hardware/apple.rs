@@ -79,8 +79,14 @@ impl Notifications {
         if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {return}
         let center = objc2_user_notifications::UNUserNotificationCenter::currentNotificationCenter();
         let options = objc2_user_notifications::UNAuthorizationOptions::Alert
-            | objc2_user_notifications::UNAuthorizationOptions::Sound;
+            | objc2_user_notifications::UNAuthorizationOptions::Sound
+            | objc2_user_notifications::UNAuthorizationOptions::Badge;
         center.requestAuthorizationWithOptions_completionHandler(options, &RcBlock::new(|_, _| {}));
+    }
+    pub fn clear() {
+        if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {return}
+        let center = objc2_user_notifications::UNUserNotificationCenter::currentNotificationCenter();
+        center.removeAllDeliveredNotifications();
     }
     pub fn send(header: &str, body: &str) {
         if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_none() {return}
@@ -91,10 +97,12 @@ impl Notifications {
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(header));
         content.setBody(&NSString::from_str(body));
+        content.setBadge(Some(&NSNumber::new_i32(1)));
         let id = NSString::from_str(&format!("{:032x}", rand::random::<u128>()));
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+        let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound
+            | UNAuthorizationOptions::Badge;
         center.requestAuthorizationWithOptions_completionHandler(options, &RcBlock::new(move |granted: objc2::runtime::Bool, _| {
             if granted.as_bool() {
                 UNUserNotificationCenter::currentNotificationCenter()
@@ -429,7 +437,7 @@ impl PickRequest {
                         PHPickerFilter::imagesFilter(), PHPickerFilter::videosFilter(),
                     ]),
                 ),
-                _ => unreachable!("This selection uses the document picker"),
+                _ => unreachable!("This selection does not use the photo picker"),
             };
             config.setFilter(Some(&filter));
             config.setSelectionLimit(if self.multiple() {0} else {1});
@@ -445,6 +453,7 @@ impl PickRequest {
             PickKind::Visual => vec![UTTypeImage.retain(), UTTypeMovie.retain()],
             PickKind::Media => vec![UTTypeAudio.retain(), UTTypeMovie.retain()],
             PickKind::File | PickKind::Data => vec![UTTypeData.retain()],
+            PickKind::Contact => unreachable!("Contacts do not use the document picker"),
         }}
     }
 

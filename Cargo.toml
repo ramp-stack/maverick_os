@@ -79,6 +79,11 @@ futures-timer = {version = "3.0.3"}
 objc2-ui-kit = {version = "0.3.1", features = ["objc2-uniform-type-identifiers"]}
 objc2-avf-audio = {version = "0.3.2"}
 objc2-quartz-core = {version = "0.3.2"}
+objc2-contacts = {version = "0.3.2", default-features = false, features = [
+    "std", "block2", "CNContact", "CNContactFetchRequest", "CNContactFormatter",
+    "CNContactStore", "CNFetchRequest", "CNLabeledValue", "CNPhoneNumber",
+    "CNPostalAddress", "CNPostalAddressFormatter",
+]}
 
 
 [target.'cfg(target_os = "android")'.dependencies]

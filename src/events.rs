@@ -5,6 +5,7 @@ use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey};
 
 use std::hash::{DefaultHasher, Hasher, Hash};
+use std::collections::BTreeMap;
 
 use crate::hardware;
 use crate::inputs::{Input, Media, DeviceInput, Modifiers, Key, KeyboardState, MouseButton, MouseState};
@@ -14,6 +15,8 @@ pub enum Output {Input(Input), GeometryChanged, Wake}
 pub struct Events {
     modifiers: Modifiers,
     touching: bool,
+    touches: BTreeMap<u64, (f32, f32)>,
+    pinch: Option<(u64, u64)>,
     scroll: Option<(f32, f32)>,
     mouse: (f64, f64),
     hardware: hardware::Events,
@@ -21,8 +24,9 @@ pub struct Events {
 }
 impl Events {
     pub fn new(window: &crate::Window, proxy: EventLoopProxy<Output>) -> Self {
-        Self {
+        Events {
             modifiers: Modifiers::default(), touching: false, scroll: None,
+            touches: BTreeMap::new(), pinch: None,
             mouse: (0.0, 0.0), hardware: hardware::Events::new(window, proxy.clone()), proxy,
         }
     }
@@ -79,7 +83,17 @@ impl Events {
     pub fn suspend(&mut self) {
         self.scroll = None;
         self.touching = false;
+        self.touches.clear();
+        self.pinch = None;
         self.hardware.suspend();
+    }
+
+    pub fn pinch_geometry(&self) -> Option<((f32, f32), f32)> {
+        let (first, second) = self.pinch?;
+        let first = self.touches.get(&first)?;
+        let second = self.touches.get(&second)?;
+        Some((((first.0 + second.0) / 2.0, (first.1 + second.1) / 2.0),
+            (first.0 - second.0).hypot(first.1 - second.1)))
     }
 
     pub fn process(&mut self, event: WindowEvent, scale: f64) -> Option<Input> {
@@ -89,6 +103,8 @@ impl Events {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged{..} => {
                 self.scroll = None;
                 self.touching = false;
+                self.touches.clear();
+                self.pinch = None;
                 None
             },
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => {Self::text(&self.proxy, &text); None}
@@ -152,6 +168,38 @@ impl Events {
                     Self::hash(device_id), DeviceInput::Mouse(mouse, MouseState::Moved),
                 ))
             },
+            WindowEvent::PinchGesture {device_id, delta, phase} if self.touches.is_empty() => {
+                let factor = (1.0 + delta) as f32;
+                let change = (factor.is_finite() && factor > 0.0 && factor != 1.0)
+                    .then_some(MouseState::Zoom(factor));
+                let states = match phase {
+                    TouchPhase::Started => [Some(MouseState::ZoomStarted), change],
+                    TouchPhase::Moved => [change, None],
+                    TouchPhase::Ended => [change, Some(MouseState::ZoomEnded)],
+                    TouchPhase::Cancelled => [Some(MouseState::ZoomEnded), None],
+                };
+                for state in states.into_iter().flatten() {
+                    let _ = self.proxy.send_event(Output::Input(Input::Device(
+                        Events::hash(device_id), DeviceInput::Mouse(mouse, state),
+                    )));
+                }
+                None
+            }
+            WindowEvent::MouseWheel {device_id, delta, ..} if self.modifiers.control => {
+                let amount = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 0.12,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / scale) as f32 * 0.01,
+                };
+                let factor = amount.exp();
+                if factor.is_finite() && factor > 0.0 && factor != 1.0 {
+                    for state in [MouseState::ZoomStarted, MouseState::Zoom(factor), MouseState::ZoomEnded] {
+                        let _ = self.proxy.send_event(Output::Input(Input::Device(
+                            Events::hash(device_id), DeviceInput::Mouse(mouse, state),
+                        )));
+                    }
+                }
+                None
+            }
             WindowEvent::MouseWheel{device_id, delta, phase} => match delta {
                 MouseScrollDelta::LineDelta(x, y) => {
                     let shift = self.modifiers.shift;
@@ -204,20 +252,51 @@ impl Events {
                 let position = Self::logical(touch.location.x, touch.location.y, scale);
                 match touch.phase {
                     TouchPhase::Started => {
-                        self.scroll  = Some(position);
-                        self.touching = true;
-                        Some(Input::Device(u64::MAX, DeviceInput::Mouse(
-                            position, MouseState::Pressed(MouseButton::Left),
-                        )))
+                        self.touches.insert(touch.id, position);
+                        if self.touches.len() == 1 {
+                            self.scroll = Some(position);
+                            self.touching = true;
+                            Some(Input::Device(u64::MAX, DeviceInput::Mouse(
+                                position, MouseState::Pressed(MouseButton::Left),
+                            )))
+                        } else if self.touches.len() == 2 && self.touching {
+                            self.touching = false;
+                            self.scroll = None;
+                            let mut ids = self.touches.keys().copied();
+                            self.pinch = Some((ids.next().unwrap(), ids.next().unwrap()));
+                            let (center, _) = self.pinch_geometry().unwrap();
+                            Some(Input::Device(u64::MAX, DeviceInput::Mouse(center, MouseState::ZoomStarted)))
+                        } else {None}
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
+                        let zoom = self.pinch.filter(|(first, second)| *first == touch.id || *second == touch.id)
+                            .and_then(|_| self.pinch_geometry());
+                        let was_touching = self.touching;
+                        self.touches.remove(&touch.id);
                         self.touching = false;
                         self.scroll = None;
-                        Some(Input::Device(u64::MAX, DeviceInput::Mouse(
-                            position, MouseState::Released(MouseButton::Left),
-                        )))
+                        if let Some((center, _)) = zoom {
+                            self.pinch = None;
+                            Some(Input::Device(u64::MAX, DeviceInput::Mouse(center, MouseState::ZoomEnded)))
+                        } else if was_touching {
+                            Some(Input::Device(u64::MAX, DeviceInput::Mouse(
+                                position, MouseState::Released(MouseButton::Left),
+                            )))
+                        } else {None}
                     }
                     TouchPhase::Moved => {
+                        let previous = self.pinch_geometry();
+                        let point = self.touches.get_mut(&touch.id)?;
+                        *point = position;
+                        if let Some((previous_center, previous)) = previous {
+                            let (center, distance) = self.pinch_geometry().unwrap();
+                            let factor = distance / previous;
+                            return (factor.is_finite() && factor > 0.0
+                                && (factor != 1.0 || center != previous_center)).then_some(
+                                Input::Device(u64::MAX, DeviceInput::Mouse(center, MouseState::Zoom(factor))),
+                            );
+                        }
+                        if !self.touching {return None;}
                         self.scroll.and_then(|(prev_x, prev_y)| {
                             self.scroll = Some(position);
                             let dx = position.0 - prev_x;
@@ -237,7 +316,12 @@ impl Events {
             WindowEvent::HoveredFile(path) => Some(Input::HoveredFile(path)),
             WindowEvent::HoveredFileCancelled => Some(Input::HoveredFileCancelled),
             WindowEvent::Focused(focused) => {
-                if !focused {self.scroll = None; self.touching = false;}
+                if !focused {
+                    self.scroll = None;
+                    self.touching = false;
+                    self.touches.clear();
+                    self.pinch = None;
+                }
                 Some(Input::WindowFocused(focused))
             }
             WindowEvent::ModifiersChanged(mods) => {

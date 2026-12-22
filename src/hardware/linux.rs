@@ -21,8 +21,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use super::{
-    Camera, Microphone, Capture, Data, Format, Hardware, Image, Media, Pickable, Picked, PickResult,
-    PushToken, Sample, Sound,
+    Camera, Microphone, Capture, Data, DeviceContact, Format, Hardware, Image, Media,
+    Pickable, Picked, PickResult, PushToken, Sample, Sound,
 };
 use super::capture::{Feed, Frame};
 use super::picker::{PickKind, PickRequest};
@@ -213,6 +213,10 @@ impl Push {
         std::future::pending().await
     }
 
+    pub fn clear() {
+        // TODO: Retain portal notification identifiers so delivered alerts can be removed.
+    }
+
     pub fn notify(_proxy: EventLoopProxy<Output>, header: String, body: String) {
         RUNTIME.get().unwrap().block_on(async move {
             tokio::spawn(async move {
@@ -282,6 +286,12 @@ pub struct DataPicker {
     worker: tokio::task::JoinHandle<()>,
 }
 impl DataPicker {
+    pub fn contacts_available() -> bool {false}
+
+    pub async fn all_contacts() -> Result<Vec<DeviceContact>, String> {
+        Err("Importing all contacts is unavailable on this platform.".into())
+    }
+
     pub fn new() -> Self {
         let (tx, rx): (AsyncTx<spsc::List<PickRequest>>, crossfire::AsyncRx<_>) =
             spsc::build(spsc::List::new());
@@ -295,7 +305,12 @@ impl DataPicker {
 
     pub fn pick<P: Pickable>(&self, hardware: &Hardware) -> Picked<P> {
         let (tx, rx): (AsyncTx<spsc::One<PickResult>>, _) = spsc::build(spsc::One::new());
-        self.tx.try_send(P::request(tx)).unwrap();
+        let request = P::request(tx);
+        if matches!(request.kind(), PickKind::Contact) {
+            request.cancel();
+            return Picked::new(rx, hardware);
+        }
+        self.tx.try_send(request).unwrap();
         Picked::new(rx, hardware)
     }
 
@@ -322,6 +337,7 @@ impl DataPicker {
                 PickKind::Media => Some(FileFilter::new("Audio and video")
                     .mimetype("audio/*").mimetype("video/*")),
                 PickKind::File | PickKind::Data => None,
+                PickKind::Contact => unreachable!("Contacts do not use the file picker"),
             };
             if let Some(filter) = filter {open = open.filters([filter]);}
             let result = {

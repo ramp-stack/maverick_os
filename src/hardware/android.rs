@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{
-    Camera, Microphone, Capture, Data, Format, Hardware, Image, Media, Pickable, Picked, PickResult,
-    Pixel, PushToken, Sample, Sound,
+    Camera, Microphone, Capture, Data, DeviceContact, Format, Hardware, Image, Media,
+    Pickable, Picked, PickResult, Pixel, PushToken, Sample, Sound,
 };
 use super::capture::{Feed, Frame};
 use super::picker::{PickKind, PickRequest};
@@ -279,6 +279,14 @@ impl Push {
             _ => std::future::pending().await,
         }
     }
+    pub fn clear() {
+        Bridge::with(|env, activity| {
+            let service = env.new_string("notification")?;
+            let manager = env.call_method(activity, "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;", &[JValue::Object(&service)])?.l()?;
+            env.call_method(manager, "cancelAll", "()V", &[]).map(|_| ())
+        });
+    }
     pub fn notify(_proxy: EventLoopProxy<Output>, header: String, body: String) {
         Bridge::with(|env, activity| {
             let header = env.new_string(header)?;
@@ -301,6 +309,12 @@ pub struct DataPicker {
     worker: tokio::task::JoinHandle<()>,
 }
 impl DataPicker {
+    pub fn contacts_available() -> bool {false}
+
+    pub async fn all_contacts() -> Result<Vec<DeviceContact>, String> {
+        Err("Importing all contacts is unavailable on this platform.".into())
+    }
+
     pub fn new() -> Self {
         let (tx, rx): (AsyncTx<spsc::List<PickRequest>>, crossfire::AsyncRx<_>) =
             spsc::build(spsc::List::new());
@@ -313,7 +327,12 @@ impl DataPicker {
     }
     pub fn pick<P: Pickable>(&self, hardware: &Hardware) -> Picked<P> {
         let (tx, rx): (AsyncTx<spsc::One<PickResult>>, _) = spsc::build(spsc::One::new());
-        self.tx.try_send(P::request(tx)).unwrap();
+        let request = P::request(tx);
+        if matches!(request.kind(), PickKind::Contact) {
+            request.cancel();
+            return Picked::new(rx, hardware);
+        }
+        self.tx.try_send(request).unwrap();
         Picked::new(rx, hardware)
     }
     pub fn cancel(&self) {self.changed.notify_one();}
@@ -327,6 +346,7 @@ impl DataPicker {
             PickKind::Visual => "image/*,video/*",
             PickKind::Media => "audio/*,video/*",
             PickKind::File | PickKind::Data => "*/*",
+            PickKind::Contact => unreachable!("Contacts do not use the file picker"),
         };
         let mut title = "Choose files".to_owned();
         loop {

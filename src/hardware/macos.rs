@@ -53,9 +53,10 @@ use std::ptr::NonNull;
 use crate::inputs::{Input, Media as MediaInput};
 use crate::events::Output;
 use crate::hardware::{
-    Data, Hardware, Image, Media, Pickable, Picked, PickResult, PushToken,
+    Data, DeviceContact, Hardware, Image, Media, Pickable, Picked, PickResult, PushToken,
 };
 use super::apple::{AudioType, MovieType, PickRequest, PickState, MediaCommands};
+use super::picker::PickKind;
 
 thread_local! {static PUSH: Option<_Push> = _Push::new();}
 
@@ -235,6 +236,14 @@ pub struct Push {
 
 impl Push {
     pub fn new() -> Self {Self {destination: None, previous: None}}
+    pub fn clear() {
+        DispatchQueue::main().exec_async(|| {
+            if NSBundle::mainBundle().bundleIdentifier().is_none() {return}
+            super::apple::Notifications::clear();
+            NSApplication::sharedApplication(MainThreadMarker::new().unwrap())
+                .dockTile().setBadgeLabel(None);
+        });
+    }
     pub async fn next(&mut self) -> PushToken {
         if self.destination.is_none() {
             let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -337,6 +346,12 @@ pub struct DataPicker {
 }
 
 impl DataPicker {
+    pub fn contacts_available() -> bool {false}
+
+    pub async fn all_contacts() -> Result<Vec<DeviceContact>, String> {
+        Err("Importing all contacts is unavailable on this platform.".into())
+    }
+
     pub fn new() -> Self {
         let mtm = MainThreadMarker::new().expect("main thread");
         let (tx, rx) = spsc::build(spsc::List::new());
@@ -357,7 +372,12 @@ impl DataPicker {
 
     pub fn pick<P: Pickable>(&self, hardware: &Hardware) -> Picked<P> {
         let (tx, rx): (AsyncTx<spsc::One<PickResult>>, _) = spsc::build(spsc::One::new());
-        self.tx.try_send(P::request(tx)).unwrap();
+        let request = P::request(tx);
+        if matches!(request.kind(), PickKind::Contact) {
+            request.cancel();
+            return Picked::new(rx, hardware);
+        }
+        self.tx.try_send(request).unwrap();
         let delegate = MainThreadBound::new(self.delegate.clone(), self.delegate.mtm());
         DispatchQueue::main().exec_async(move || {
             delegate.get(MainThreadMarker::new().unwrap()).show();

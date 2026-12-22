@@ -4,14 +4,14 @@ use winit::keyboard::{Key, NamedKey};
 use crossfire::{spsc, AsyncRx, AsyncTx};
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::{DispatchQueue, MainThreadBound};
+use dispatch2::{DispatchQueue, DispatchQoS, GlobalQueueIdentifier, MainThreadBound};
 use objc2::{
     AnyThread, MainThreadOnly, MainThreadMarker, extern_class, extern_methods,
-    define_class, msg_send, sel, ClassType, DefinedClass, Message
+    define_class, extern_protocol, msg_send, sel, ClassType, DefinedClass, Message
 };
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_foundation::{
-    NSBundle, NSError, NSUserActivity,
+    NSBundle, NSError, NSUserActivity, NSPredicate,
     NSString, NSArray, NSSet, NSData, NSNotification, NSNotificationCenter, NSObject,
     NSObjectProtocol, NSNumber, NSValue, NSURL, NSDictionary, NSMutableCopying, NSRunLoop, NSRunLoopCommonModes,
     NSObjectNSKeyValueObserverRegistration, NSKeyValueObservingOptions,
@@ -24,9 +24,20 @@ use objc2_avf_audio::{
     AVAudioSessionInterruptionTypeKey, AVAudioSessionInterruptionType,
 };
 use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_contacts::{
+    CNAuthorizationStatus, CNContact, CNContactFetchRequest, CNContactFormatter,
+    CNContactFormatterStyle, CNContactStore, CNEntityType, CNKeyDescriptor, CNLabeledValue,
+    CNPostalAddressFormatter, CNPostalAddressFormatterStyle,
+    CNContactIdentifierKey, CNContactNamePrefixKey, CNContactGivenNameKey,
+    CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactNameSuffixKey,
+    CNContactNicknameKey, CNContactOrganizationNameKey, CNContactDepartmentNameKey,
+    CNContactJobTitleKey, CNContactImageDataKey, CNContactThumbnailImageDataKey,
+    CNContactPhoneNumbersKey, CNContactEmailAddressesKey, CNContactPostalAddressesKey,
+    CNContactBirthdayKey, CNContactUrlAddressesKey,
+};
 use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink, CAFrameRateRange, CATransaction};
-use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::rc::{Retained, Allocated, Weak};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
+use objc2::rc::{autoreleasepool, Retained, Allocated, Weak};
 use objc2_ui_kit::{
     UIPasteboard, UIApplication, UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UIImage,
     UIViewController, UIViewAutoresizing, UIWindow, UIWindowScene, UISceneActivationState, UIScene,
@@ -68,8 +79,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::hardware::{
-    Data, Hardware, Image, Media, Pickable, Picked, PickResult, PushToken,
+    Data, DeviceContact, Hardware, Image, Media, Pickable, Picked, PickResult, PushToken,
 };
+use super::picker::PickKind;
 use super::apple::{AudioType, MovieType, PickRequest, PickState};
 use super::apple::MediaCommands;
 use crate::inputs::{Input, Media as MediaInput, DeviceInput, MouseState};
@@ -593,7 +605,7 @@ impl Events {
         self.velocity = (self.velocity.0 * decay, self.velocity.1 * decay);
         self.updated = (elapsed < remaining).then_some(now);
         Some(Input::Device(u64::MAX, DeviceInput::Mouse(
-            self.position, MouseState::Scroll(delta.0, delta.1)
+            self.position, MouseState::ScrollMomentum(delta.0, delta.1)
         )))
     }
     fn reset_gesture(&mut self) {
@@ -728,6 +740,18 @@ pub struct Push {
 
 impl Push {
     pub fn new() -> Self {Self {destination: None, previous: None}}
+    pub fn clear() {
+        DispatchQueue::main().exec_async(|| {
+            if NSBundle::mainBundle().bundleIdentifier().is_none() {return}
+            super::apple::Notifications::clear();
+            let center = objc2_user_notifications::UNUserNotificationCenter::currentNotificationCenter();
+            center.setBadgeCount_withCompletionHandler(0, Some(&RcBlock::new(|error: *mut NSError| {
+                if let Some(error) = unsafe {error.as_ref()} {
+                    log::warn!("Could not clear notification badge: {error:?}");
+                }
+            })));
+        });
+    }
     pub async fn next(&mut self) -> PushToken {
         if self.destination.is_none() {
             let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -839,12 +863,224 @@ impl PHPickerViewController {
     );
 }
 
+// objc2-contacts-ui does not expose the iOS contact picker.
+#[link(name = "ContactsUI", kind = "framework")]
+unsafe extern "C" {}
+
+extern_class!(
+    #[unsafe(super(UIViewController, UIResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct CNContactPickerViewController;
+);
+
+impl CNContactPickerViewController {
+    extern_methods!(
+        #[unsafe(method(new))]
+        #[unsafe(method_family = new)]
+        fn new(mtm: MainThreadMarker) -> Retained<CNContactPickerViewController>;
+
+        #[unsafe(method(setDelegate:))]
+        #[unsafe(method_family = none)]
+        fn set_delegate(&self, delegate: Option<&ProtocolObject<dyn CNContactPickerDelegate>>);
+
+        #[unsafe(method(setPredicateForSelectionOfContact:))]
+        #[unsafe(method_family = none)]
+        fn set_selection_predicate(&self, predicate: Option<&NSPredicate>);
+    );
+}
+
+extern_protocol!(
+    unsafe trait CNContactPickerDelegate: NSObjectProtocol + MainThreadOnly {
+        #[optional]
+        #[unsafe(method(contactPickerDidCancel:))]
+        #[unsafe(method_family = none)]
+        fn contact_picker_did_cancel(&self, picker: &CNContactPickerViewController);
+
+        #[optional]
+        #[unsafe(method(contactPicker:didSelectContact:))]
+        #[unsafe(method_family = none)]
+        fn contact_picker_did_select(&self, picker: &CNContactPickerViewController, contact: &CNContact);
+
+        #[optional]
+        #[unsafe(method(contactPicker:didSelectContacts:))]
+        #[unsafe(method_family = none)]
+        fn contact_picker_did_select_many(&self, picker: &CNContactPickerViewController, contacts: &NSArray<CNContact>);
+    }
+);
+
+impl DeviceContact {
+    fn from_native(contact: &CNContact) -> Result<DeviceContact, String> {
+        unsafe {
+            if !contact.isKeyAvailable(CNContactIdentifierKey) {
+                return Err("The selected contact's identifier is unavailable.".into());
+            }
+            let text = |key: &NSString, getter: unsafe fn(&CNContact) -> Retained<NSString>| {
+                if contact.isKeyAvailable(key) {getter(contact).to_string()} else {String::new()}
+            };
+            let descriptor = CNContactFormatter::descriptorForRequiredKeysForStyle(
+                CNContactFormatterStyle::FullName,
+            );
+            let name = if contact.areKeysAvailable(&NSArray::from_retained_slice(&[descriptor])) {
+                CNContactFormatter::stringFromContact_style(contact, CNContactFormatterStyle::FullName)
+                    .map(|name| name.to_string()).unwrap_or_default()
+            } else {
+                [
+                    text(CNContactNamePrefixKey, CNContact::namePrefix),
+                    text(CNContactGivenNameKey, CNContact::givenName),
+                    text(CNContactMiddleNameKey, CNContact::middleName),
+                    text(CNContactFamilyNameKey, CNContact::familyName),
+                    text(CNContactNameSuffixKey, CNContact::nameSuffix),
+                ].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
+            };
+            let image = if contact.isKeyAvailable(CNContactImageDataKey) {contact.imageData()}
+                else {None};
+            let image = image.or_else(|| {
+                if contact.isKeyAvailable(CNContactThumbnailImageDataKey) {contact.thumbnailImageData()}
+                else {None}
+            });
+            let image = image.map(|image| DataPicker::image(&image)).transpose()
+                .map_err(|error| format!("Could not open the photo for {name}: {error}"))?;
+            let phones = if contact.isKeyAvailable(CNContactPhoneNumbersKey) {
+                contact.phoneNumbers().iter().map(|value| {
+                    (DeviceContact::native_label(value.label()), value.value().stringValue().to_string())
+                }).collect()
+            } else {Vec::new()};
+            let emails = if contact.isKeyAvailable(CNContactEmailAddressesKey) {
+                contact.emailAddresses().iter().map(|value| {
+                    (DeviceContact::native_label(value.label()), value.value().to_string())
+                }).collect()
+            } else {Vec::new()};
+            let addresses = if contact.isKeyAvailable(CNContactPostalAddressesKey) {
+                contact.postalAddresses().iter().map(|value| {
+                    let address = CNPostalAddressFormatter::stringFromPostalAddress_style(
+                        &value.value(), CNPostalAddressFormatterStyle::MailingAddress,
+                    );
+                    (DeviceContact::native_label(value.label()), address.to_string())
+                }).collect()
+            } else {Vec::new()};
+            let birthday = if contact.isKeyAvailable(CNContactBirthdayKey) {
+                contact.birthday().map(|date| {
+                    match (u8::try_from(date.day()), u8::try_from(date.month())) {
+                        (Ok(day), Ok(month)) => Ok((day, month)),
+                        _ => Err("A selected contact's birthday has no valid day and month.".to_string()),
+                    }
+                }).transpose()?
+            } else {None};
+            let mut details = Vec::new();
+            for (label, value) in [
+                ("Last name", text(CNContactFamilyNameKey, CNContact::familyName)),
+                ("Company", text(CNContactOrganizationNameKey, CNContact::organizationName)),
+                ("Job title", text(CNContactJobTitleKey, CNContact::jobTitle)),
+                ("Department", text(CNContactDepartmentNameKey, CNContact::departmentName)),
+                ("Nickname", text(CNContactNicknameKey, CNContact::nickname)),
+            ] {
+                if !value.is_empty() {details.push((label.to_string(), value));}
+            }
+            if contact.isKeyAvailable(CNContactUrlAddressesKey) {
+                for value in contact.urlAddresses().iter() {
+                    let label = DeviceContact::native_label(value.label());
+                    let label = if label.is_empty() {"Website".into()} else {format!("Website ({label})")};
+                    details.push((label, value.value().to_string()));
+                }
+            }
+            Ok(DeviceContact {
+                identifier: contact.identifier().to_string(), name, image, phones, emails,
+                addresses, birthday, details,
+            })
+        }
+    }
+
+    fn native_label(label: Option<Retained<NSString>>) -> String {
+        label.map(|label| unsafe {
+            CNLabeledValue::<NSString>::localizedStringForLabel(&label).to_string()
+        }).unwrap_or_default()
+    }
+}
+
 pub struct DataPicker {
     tx: AsyncTx<spsc::List<PickRequest>>,
     delegate: Retained<LibraryPickerDelegate>,
 }
 
 impl DataPicker {
+    pub fn contacts_available() -> bool {true}
+
+    pub async fn all_contacts() -> Result<Vec<DeviceContact>, String> {
+        if unsafe {CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts)}
+            == CNAuthorizationStatus::NotDetermined
+        {
+            let (tx, rx): (AsyncTx<spsc::One<Option<String>>>, AsyncRx<_>) =
+                spsc::build(spsc::One::new());
+            let completion = RcBlock::new(move |_: Bool, error: *mut NSError| {
+                let error = unsafe {error.as_ref()}
+                    .map(|error| error.localizedDescription().to_string());
+                let _ = tx.try_send(error);
+            });
+            let store = unsafe {CNContactStore::new()};
+            unsafe {store.requestAccessForEntityType_completionHandler(CNEntityType::Contacts, &completion);}
+            let error = rx.recv().await.expect("Contacts permission callback disconnected");
+            DataPicker::contacts_access()?;
+            if let Some(error) = error {return Err(format!("Could not request Contacts access: {error}"));}
+        }
+        DataPicker::contacts_access()?;
+        let (tx, rx): (AsyncTx<spsc::One<Result<Vec<DeviceContact>, String>>>, AsyncRx<_>) =
+            spsc::build(spsc::One::new());
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+            DispatchQoS::UserInitiated,
+        ));
+        queue.exec_async(move || autoreleasepool(|_| {
+            if tx.is_disconnected() {return;}
+            let result = (|| unsafe {
+                DataPicker::contacts_access()?;
+                let mut keys: Vec<Retained<ProtocolObject<dyn CNKeyDescriptor>>> = [
+                    CNContactIdentifierKey, CNContactNamePrefixKey, CNContactGivenNameKey,
+                    CNContactMiddleNameKey, CNContactFamilyNameKey, CNContactNameSuffixKey,
+                    CNContactNicknameKey, CNContactOrganizationNameKey, CNContactDepartmentNameKey,
+                    CNContactJobTitleKey, CNContactImageDataKey, CNContactThumbnailImageDataKey,
+                    CNContactPhoneNumbersKey, CNContactEmailAddressesKey, CNContactPostalAddressesKey,
+                    CNContactBirthdayKey, CNContactUrlAddressesKey,
+                ].into_iter().map(|key| ProtocolObject::from_retained(key.retain())).collect();
+                keys.push(CNContactFormatter::descriptorForRequiredKeysForStyle(
+                    CNContactFormatterStyle::FullName,
+                ));
+                let request = CNContactFetchRequest::initWithKeysToFetch(
+                    CNContactFetchRequest::alloc(), &NSArray::from_retained_slice(&keys),
+                );
+                request.setUnifyResults(true);
+                let contacts = RefCell::new(Ok(Vec::new()));
+                let block = RcBlock::new(|contact: NonNull<CNContact>, mut stop: NonNull<Bool>| {
+                    if tx.is_disconnected() {
+                        *stop.as_mut() = Bool::YES;
+                        return;
+                    }
+                    let item = autoreleasepool(|_| DeviceContact::from_native(contact.as_ref()));
+                    let mut result = contacts.borrow_mut();
+                    match item {
+                        Ok(contact) => result.as_mut().unwrap().push(contact),
+                        Err(error) => {
+                            *result = Err(error);
+                            *stop.as_mut() = Bool::YES;
+                        }
+                    }
+                });
+                let store = CNContactStore::new();
+                let mut error = None;
+                let success = store.enumerateContactsWithFetchRequest_error_usingBlock(
+                    &request, Some(&mut error), &block,
+                );
+                drop(block);
+                if !success {
+                    let error = error.expect("Contacts enumeration failed without an error");
+                    return Err(format!("Could not import contacts: {}", error.localizedDescription()));
+                }
+                DataPicker::contacts_access()?;
+                contacts.into_inner()
+            })();
+            let _ = tx.try_send(result);
+        }));
+        rx.recv().await.expect("Contacts import worker disconnected")
+    }
+
     pub fn new() -> Self {
         let mtm = MainThreadMarker::new().expect("main thread");
         let (tx, rx) = spsc::build(spsc::List::new());
@@ -877,6 +1113,19 @@ impl DataPicker {
     }
 
     pub fn cancel(&self) {self.delegate.cancel();}
+
+    fn contacts_access() -> Result<(), String> {
+        match unsafe {CNContactStore::authorizationStatusForEntityType(CNEntityType::Contacts)} {
+            CNAuthorizationStatus::Authorized | CNAuthorizationStatus::Limited => Ok(()),
+            CNAuthorizationStatus::Denied => Err(
+                "Allow Contacts access for this app in Settings, then try importing again."
+                    .to_string(),
+            ),
+            CNAuthorizationStatus::Restricted => Err("Contacts access is restricted on this device.".into()),
+            CNAuthorizationStatus::NotDetermined => Err("Allow Contacts access, then try importing again.".into()),
+            _ => Err("Contacts access is unavailable.".into()),
+        }
+    }
 }
 
 impl Drop for DataPicker {
@@ -901,6 +1150,9 @@ impl Drop for DataPicker {
             if let Some(picker) = controller.downcast_ref::<PHPickerViewController>() {
                 unsafe {picker.set_delegate(None);}
             }
+            if let Some(picker) = controller.downcast_ref::<CNContactPickerViewController>() {
+                picker.set_delegate(None);
+            }
             LibraryPickerDelegate::dismiss(&controller, RcBlock::new(|| {}));
         }
     }
@@ -918,7 +1170,21 @@ define_class!(
     #[ivars = PickerIvars]
     struct LibraryPickerDelegate;
 
-    unsafe impl NSObjectProtocol for LibraryPickerDelegate {}
+    unsafe impl NSObjectProtocol for LibraryPickerDelegate {
+        #[unsafe(method(respondsToSelector:))]
+        fn responds_to_selector(&self, selector: Sel) -> bool {
+            if selector == sel!(contactPicker:didSelectContacts:)
+                || selector == sel!(contactPicker:didSelectContact:)
+            {
+                self.ivars().current.borrow().as_ref().is_some_and(|state| {
+                    matches!(state.request().kind(), PickKind::Contact)
+                        && state.request().multiple() == (selector == sel!(contactPicker:didSelectContacts:))
+                })
+            } else {
+                unsafe {msg_send![super(self), respondsToSelector: selector]}
+            }
+        }
+    }
 
     unsafe impl UIAdaptivePresentationControllerDelegate for LibraryPickerDelegate {
         #[unsafe(method(presentationControllerDidDismiss:))]
@@ -1004,9 +1270,53 @@ define_class!(
             Self::dismiss(picker, completion);
         }
     }
+
+    unsafe impl CNContactPickerDelegate for LibraryPickerDelegate {
+        #[unsafe(method(contactPickerDidCancel:))]
+        fn contact_picker_did_cancel(&self, picker: &CNContactPickerViewController) {
+            let Some(id) = self.claim_selection(picker) else {return};
+            let delegate = self.retain();
+            let completion = RcBlock::new(move || {
+                let Some(request) = delegate.dismissed(&id) else {return};
+                request.cancel();
+                delegate.show();
+            });
+            LibraryPickerDelegate::dismiss(picker, completion);
+        }
+
+        #[unsafe(method(contactPicker:didSelectContact:))]
+        fn contact_picker_did_select(&self, picker: &CNContactPickerViewController, contact: &CNContact) {
+            self.selected_contacts(picker, &NSArray::from_retained_slice(&[contact.retain()]));
+        }
+
+        #[unsafe(method(contactPicker:didSelectContacts:))]
+        fn contact_picker_did_select_many(&self, picker: &CNContactPickerViewController, contacts: &NSArray<CNContact>) {
+            self.selected_contacts(picker, contacts);
+        }
+    }
 );
 
 impl LibraryPickerDelegate {
+    fn selected_contacts(&self, picker: &CNContactPickerViewController, contacts: &NSArray<CNContact>) {
+        let Some(id) = self.claim_selection(picker) else {return};
+        let delegate = self.retain();
+        let contacts = contacts.retain();
+        let completion = RcBlock::new(move || {
+            let Some(mut request) = delegate.dismissed(&id) else {return};
+            if request.disconnected() || contacts.is_empty() {
+                request.cancel();
+                delegate.show();
+                return;
+            }
+            let items = contacts.iter().map(|contact| DeviceContact::from_native(&contact)).collect();
+            if let Some(message) = request.accept_contacts(items) {
+                *delegate.ivars().current.borrow_mut() = Some(PickState::Rejected(request, message));
+            } else {request.finish();}
+            delegate.show();
+        });
+        LibraryPickerDelegate::dismiss(picker, completion);
+    }
+
     fn claim_selection(&self, controller: &UIViewController) -> Option<Arc<()>> {
         if !self.ivars().controller.borrow().as_ref()
             .is_some_and(|active| std::ptr::eq(&**active, controller)) {return None}
@@ -1025,7 +1335,9 @@ impl LibraryPickerDelegate {
         }
         let Some(PickState::Dismissing(request)) = current.take() else {unreachable!()};
         drop(current);
-        self.ivars().controller.borrow_mut().take();
+        if let Some(controller) = self.ivars().controller.borrow_mut().take()
+            && let Some(picker) = controller.downcast_ref::<CNContactPickerViewController>()
+        {picker.set_delegate(None);}
         Some(request)
     }
 
@@ -1200,6 +1512,12 @@ impl LibraryPickerDelegate {
             None => return,
             _ => unreachable!("An active picker cannot present another picker"),
         };
+        if matches!(request.kind(), PickKind::Contact) {
+            let picker = CNContactPickerViewController::new(self.mtm());
+            picker.set_selection_predicate(Some(&NSPredicate::predicateWithValue(true)));
+            self.present(&presenter, &picker, request);
+            return;
+        }
         if request.documents() {
             let types = request.file_types();
             let picker = UIDocumentPickerViewController::initForOpeningContentTypes_asCopy(
@@ -1227,6 +1545,9 @@ impl LibraryPickerDelegate {
         unsafe {presentation.setDelegate(Some(ProtocolObject::from_ref(self)));}
         *self.ivars().controller.borrow_mut() = Some(picker.retain());
         *self.ivars().current.borrow_mut() = Some(PickState::Selecting(request));
+        if let Some(picker) = picker.downcast_ref::<CNContactPickerViewController>() {
+            picker.set_delegate(Some(ProtocolObject::from_ref(self)));
+        }
         presenter.presentViewController_animated_completion(picker, true, None);
     }
 }

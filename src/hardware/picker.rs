@@ -4,9 +4,12 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use super::{Audio, Data, Hardware, Image, Media, Video, _Hardware};
+use super::{Audio, Data, DeviceContact, Hardware, Image, Media, Video, _Hardware};
 
-pub type PickResult = Result<Vec<Data>, Cancled>;
+pub type PickResult = Result<Vec<PickItem>, Cancled>;
+
+#[derive(Clone, Debug)]
+pub enum PickItem {Data(Data), Contact(DeviceContact)}
 
 #[derive(Clone, Debug)]
 pub enum Visual {Image(Image), Video(Media)}
@@ -23,7 +26,7 @@ impl std::fmt::Display for Cancled {
 impl std::error::Error for Cancled {}
 
 #[derive(Clone, Copy)]
-pub enum PickKind {Image, Video, Audio, Visual, Media, File, Data}
+pub enum PickKind {Image, Video, Audio, Visual, Media, File, Data, Contact}
 
 impl PickKind {
     pub fn image(self) -> bool {matches!(self, Self::Image | Self::Visual | Self::Data)}
@@ -34,16 +37,19 @@ impl PickKind {
 
 pub trait Pickable: Clone {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest;
-    fn from_data(items: Vec<Data>) -> Self;
+    fn from_items(items: Vec<PickItem>) -> Self;
 }
 
 impl Pickable for Data {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Data, tx)
     }
-    fn from_data(mut items: Vec<Data>) -> Self {
+    fn from_items(mut items: Vec<PickItem>) -> Self {
         assert_eq!(items.len(), 1, "A single-item picker must return one item");
-        items.pop().unwrap()
+        match items.pop().unwrap() {
+            PickItem::Data(data) => data,
+            PickItem::Contact(_) => unreachable!("The data picker returned a contact"),
+        }
     }
 }
 
@@ -51,8 +57,8 @@ impl Pickable for Image {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Image, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {
-        match Data::from_data(items) {
+    fn from_items(items: Vec<PickItem>) -> Self {
+        match Data::from_items(items) {
             Data::Image(image) => image,
             _ => unreachable!("The photo picker returned a different data type"),
         }
@@ -63,8 +69,8 @@ impl Pickable for Media {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Media, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {
-        match Data::from_data(items) {
+    fn from_items(items: Vec<PickItem>) -> Self {
+        match Data::from_items(items) {
             Data::Media(media) => media,
             _ => unreachable!("The media picker returned a different data type"),
         }
@@ -75,10 +81,10 @@ impl Pickable for Visual {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Visual, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {
-        match Data::from_data(items) {
-            Data::Image(image) => Self::Image(image),
-            Data::Media(media) => Self::Video(media),
+    fn from_items(items: Vec<PickItem>) -> Self {
+        match Data::from_items(items) {
+            Data::Image(image) => Visual::Image(image),
+            Data::Media(media) => Visual::Video(media),
             _ => unreachable!("The visual picker returned a different data type"),
         }
     }
@@ -88,24 +94,37 @@ impl Pickable for Video {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Video, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {Media::from_data(items).video}
+    fn from_items(items: Vec<PickItem>) -> Self {Media::from_items(items).video}
 }
 
 impl Pickable for Audio {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::Audio, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {Media::from_data(items).audio}
+    fn from_items(items: Vec<PickItem>) -> Self {Media::from_items(items).audio}
 }
 
 impl Pickable for PathBuf {
     fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
         PickRequest::new(PickKind::File, tx)
     }
-    fn from_data(items: Vec<Data>) -> Self {
-        match Data::from_data(items) {
+    fn from_items(items: Vec<PickItem>) -> Self {
+        match Data::from_items(items) {
             Data::File(path) => path,
             _ => unreachable!("The file picker returned a different data type"),
+        }
+    }
+}
+
+impl Pickable for DeviceContact {
+    fn request(tx: AsyncTx<spsc::One<PickResult>>) -> PickRequest {
+        PickRequest::new(PickKind::Contact, tx)
+    }
+    fn from_items(mut items: Vec<PickItem>) -> Self {
+        assert_eq!(items.len(), 1, "A single-item picker must return one item");
+        match items.pop().unwrap() {
+            PickItem::Contact(contact) => contact,
+            PickItem::Data(_) => unreachable!("The contact picker returned a different data type"),
         }
     }
 }
@@ -116,8 +135,8 @@ impl<T: Pickable> Pickable for Vec<T> {
         request.multiple = true;
         request
     }
-    fn from_data(items: Vec<Data>) -> Self {
-        items.into_iter().map(|item| T::from_data(vec![item])).collect()
+    fn from_items(items: Vec<PickItem>) -> Self {
+        items.into_iter().map(|item| T::from_items(vec![item])).collect()
     }
 }
 
@@ -134,7 +153,7 @@ impl<T: Pickable> Picked<T> {
 
     pub async fn get(&mut self) -> Result<T, Cancled> {
         if let Some(item) = &self.item {return item.clone()}
-        let item = self.rx.as_ref().unwrap().recv().await.unwrap_or(Err(Cancled)).map(T::from_data);
+        let item = self.rx.as_ref().unwrap().recv().await.unwrap_or(Err(Cancled)).map(T::from_items);
         self.item = Some(item.clone());
         item
     }
@@ -142,7 +161,7 @@ impl<T: Pickable> Picked<T> {
     pub fn try_get(&mut self) -> Option<Result<T, Cancled>> {
         if let Some(item) = &self.item {return Some(item.clone())}
         let item = match self.rx.as_ref().unwrap().try_recv() {
-            Ok(items) => items.map(T::from_data),
+            Ok(items) => items.map(T::from_items),
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(Cancled),
         };
@@ -163,7 +182,7 @@ pub struct PickRequest {
     tx: AsyncTx<spsc::One<PickResult>>,
     kind: PickKind,
     multiple: bool,
-    items: Vec<Data>,
+    items: Vec<PickItem>,
 }
 
 impl PickRequest {
@@ -180,16 +199,33 @@ impl PickRequest {
     pub fn has_items(&self) -> bool {!self.items.is_empty()}
 
     pub fn accept(&mut self, items: Vec<Result<Data, String>>) -> Option<String> {
+        self.accept_items(items.into_iter().map(|item| item.map(PickItem::Data)))
+    }
+
+    pub fn accept_contacts(&mut self, items: Vec<Result<DeviceContact, String>>) -> Option<String> {
+        self.accept_items(items.into_iter().map(|item| item.map(PickItem::Contact)))
+    }
+
+    pub fn kind(&self) -> PickKind {self.kind}
+
+    pub fn multiple(&self) -> bool {self.multiple}
+
+    fn accept_items(&mut self, items: impl IntoIterator<Item = Result<PickItem, String>>) -> Option<String> {
         let mut errors = Vec::new();
         for item in items {
             match item {
                 Ok(item) => {
                     let accepted = match &item {
-                        Data::Image(_) => self.kind.image(),
-                        Data::Media(media) if media.video.dimensions().is_some() => self.kind.video(),
-                        Data::Media(_) => self.kind.audio(),
-                        Data::File(_) => matches!(self.kind, PickKind::File | PickKind::Data),
-                        Data::Text(_) => matches!(self.kind, PickKind::Data),
+                        PickItem::Data(Data::Image(_)) => self.kind.image(),
+                        PickItem::Data(Data::Media(media)) if media.video.dimensions().is_some() => {
+                            self.kind.video()
+                        }
+                        PickItem::Data(Data::Media(_)) => self.kind.audio(),
+                        PickItem::Data(Data::File(_)) => {
+                            matches!(self.kind, PickKind::File | PickKind::Data)
+                        }
+                        PickItem::Data(Data::Text(_)) => matches!(self.kind, PickKind::Data),
+                        PickItem::Contact(_) => matches!(self.kind, PickKind::Contact),
                     };
                     if accepted {self.items.push(item);} else {
                         errors.push("The selected item does not match the requested type.".into());
@@ -213,8 +249,4 @@ impl PickRequest {
         }
         Some(message)
     }
-
-    pub fn kind(&self) -> PickKind {self.kind}
-
-    pub fn multiple(&self) -> bool {self.multiple}
 }

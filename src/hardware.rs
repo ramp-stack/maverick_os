@@ -66,7 +66,7 @@ mod capture;
 pub use capture::{Camera, Microphone, Capture};
 
 mod picker;
-pub use picker::{Cancled, PickResult, Pickable, Picked, Visual};
+pub use picker::{Cancled, PickItem, PickResult, Pickable, Picked, Visual};
 
 mod cache;
 pub use cache::Cache;
@@ -83,6 +83,19 @@ pub enum PushToken {Apns(String), Fcm(String)}
 #[derive(Debug, Clone)]
 pub enum Data {Text(String), Image(Image), Media(Media), File(PathBuf)}
 
+#[derive(Clone, Debug)]
+pub struct DeviceContact {
+    pub identifier: String,
+    pub name: String,
+    pub image: Option<Image>,
+    pub phones: Vec<(String, String)>,
+    pub emails: Vec<(String, String)>,
+    pub addresses: Vec<(String, String)>,
+    /// Day and month, without a year.
+    pub birthday: Option<(u8, u8)>,
+    pub details: Vec<(String, String)>,
+}
+
 pub struct Playback;
 impl Playback {
     pub fn update(id: u128, playing: bool) {MediaCommands::update(id, playing);}
@@ -98,6 +111,8 @@ impl PushDestination {
 #[derive(Clone)]
 pub struct Notify(EventLoopProxy<Output>);
 impl Notify {
+    /// Clears delivered notifications and their app-icon badge on supported platforms.
+    pub fn clear(&self) {Push::clear();}
     pub fn notify(&self, header: &str, body: &str) {
         Push::notify(self.0.clone(), header.to_owned(), body.to_owned());
     }
@@ -155,6 +170,13 @@ impl Hardware {
     }
 
     pub fn trigger_haptic(&self) {self.0.haptics.get_or_init(Haptics::new).trigger()}
+
+    pub fn contacts_available(&self) -> bool {DataPicker::contacts_available()}
+
+    /// Reads all contacts the user has allowed this app to access.
+    pub async fn all_contacts(&self) -> Result<Vec<DeviceContact>, String> {
+        DataPicker::all_contacts().await
+    }
 
     pub fn pick<T: Pickable>(&self) -> Picked<T> {
         self.0.picker.get_or_init(DataPicker::new).pick(self)

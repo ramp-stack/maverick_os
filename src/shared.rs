@@ -198,6 +198,23 @@ impl<S: Sharable> Shared<S> {
         }
     }
 
+    /// Wait for an external update, then read the latest state without replaying missed updates.
+    pub async fn next_snapshot(&mut self) -> Ref<'_, S> {
+        let (seen, responses) = self.responses.get_mut().unwrap();
+        loop {
+            match responses.recv().await {
+                Ok((version, origin, _)) => {
+                    if version <= *seen {continue;}
+                    *seen = version;
+                    if origin != self.subscriber {break;}
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("Shared notification failed: {error}"),
+            }
+        }
+        self.load()
+    }
+
     pub fn try_next(&mut self) -> Option<S::Response> {
         let (seen, responses) = self.responses.get_mut().unwrap();
         loop {

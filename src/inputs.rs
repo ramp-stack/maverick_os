@@ -5,6 +5,7 @@ use crate::LogicalWindow;
 pub enum Input {
     Notification(String, String),
     Media(Media),
+    Resumed,
     Resized(LogicalWindow),
     WindowFocused(bool),
     WindowMoved(i32, i32),
@@ -55,5 +56,11 @@ pub enum MouseState {
     Pressed(MouseButton),
     Released(MouseButton),
     Scroll(f32, f32),
-    Moved
+    /// Inertial movement after a touch drag has ended.
+    ScrollMomentum(f32, f32),
+    Moved,
+    ZoomStarted,
+    /// Multiplicative change from the preceding gesture update.
+    Zoom(f32),
+    ZoomEnded,
 }
