@@ -448,8 +448,10 @@ define_class!(
     unsafe impl PHPickerViewControllerDelegate for LibraryPickerDelegate {
         #[unsafe(method(picker:didFinishPicking:))]
         fn picker_did_finish_picking(&self, picker: &PHPickerViewController, results: &NSArray<PHPickerResult>) {
-            if !matches!(self.ivars().ui.borrow().as_ref(),
-                Some(PickerUI::Photos(_, shown)) if std::ptr::eq(&**shown, picker)) {return}
+            let window = match self.ivars().ui.borrow().as_ref() {
+                Some(PickerUI::Photos(window, shown)) if std::ptr::eq(&**shown, picker) => window.clone(),
+                _ => return,
+            };
             if !matches!(*self.ivars().current.borrow(), Some(PickState::Selecting(_))) {return}
             let Some(PickState::Selecting(request)) = self.ivars().current.borrow_mut().take()
                 else {unreachable!()};
@@ -457,19 +459,25 @@ define_class!(
             *self.ivars().current.borrow_mut() = Some(if results.is_empty() {
                 PickState::Dismissing(request)
             } else {PickState::Loading(request)});
-            let ui = self.ivars().ui.borrow_mut().take();
-            let Some(PickerUI::Photos(window, picker)) = ui else {unreachable!()};
             window.setDelegate(None);
             unsafe {picker.setDelegate(None);}
-            window.close();
-            if results.is_empty() {self.dismissed(&id); return}
-            let delegate = MainThreadBound::new(self.retain(), self.mtm());
-            let current = self.ivars().current.borrow();
-            let Some(PickState::Loading(request)) = current.as_ref()
-                .filter(|state| state.request().matches(&id)) else {return};
-            request.load_photos(results, move |items| {
-                delegate.get(MainThreadMarker::new().expect("main thread")).loaded(&id, items);
-            });
+            if results.is_empty() {
+                window.close();
+                self.dismissed(&id);
+                return;
+            }
+            // Keep the Photos service and its item providers alive until the transfer finishes.
+            let transfer = MainThreadBound::new((self.retain(), results.retain()), self.mtm());
+            {
+                let current = self.ivars().current.borrow();
+                let Some(PickState::Loading(request)) = current.as_ref()
+                    .filter(|state| state.request().matches(&id)) else {return};
+                request.load_photos(results, move |items| {
+                    let (delegate, _results) = transfer.into_inner(MainThreadMarker::new().unwrap());
+                    delegate.loaded(&id, items);
+                });
+            }
+            window.orderOut(None);
         }
     }
 
@@ -528,9 +536,18 @@ impl LibraryPickerDelegate {
                     }
                 }
             }
+            Some(PickState::Loading(_)) => {
+                self.close_photo_picker();
+                self.show();
+            }
             Some(PickState::Dismissing(_)) => unreachable!(),
             _ => self.show(),
         }
+    }
+
+    fn close_photo_picker(&self) {
+        let ui = self.ivars().ui.borrow_mut().take();
+        if let Some(PickerUI::Photos(window, _)) = ui {window.close();}
     }
 
     fn dismissed(&self, id: &Arc<()>) {
@@ -546,6 +563,7 @@ impl LibraryPickerDelegate {
     fn loaded(&self, id: &Arc<()>, items: Vec<Result<Data, String>>) {
         if !matches!(self.ivars().current.borrow().as_ref(),
             Some(PickState::Loading(request)) if request.matches(id)) {return}
+        self.close_photo_picker();
         let Some(PickState::Loading(mut request)) = self.ivars().current.borrow_mut().take()
             else {unreachable!()};
         if request.disconnected() {self.show(); return}

@@ -1,9 +1,9 @@
 use block2::RcBlock;
 use winit::event_loop::EventLoopProxy;
 
-use dispatch2::{DispatchQueue, DispatchQoS, GlobalQueueIdentifier};
+use dispatch2::{DispatchQueue, DispatchQoS, GlobalQueueIdentifier, MainThreadBound};
 
-use objc2::Message;
+use objc2::{MainThreadMarker, Message};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, AnyClass};
 use objc2::msg_send;
@@ -12,7 +12,8 @@ use objc2_uniform_type_identifiers::{
     UTTypeMPEG2TransportStream, UTTypeImage, UTTypeVideo, UTTypeAudio, UTTypeData,
 };
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSError, NSNumber,
+    NSArray, NSData, NSDataReadingOptions, NSDictionary, NSError, NSNumber,
+    NSItemProvider, NSItemProviderErrorCode, NSItemProviderErrorDomain,
     NSString, NSURL, NSURLContentTypeKey, NSURLIsExcludedFromBackupKey,
     NSProcessInfo,
 };
@@ -22,7 +23,9 @@ use objc2_media_player::{
     MPNowPlayingInfoPropertyPlaybackRate,
 };
 
-use objc2_photos_ui::{PHPickerConfiguration, PHPickerFilter, PHPickerResult};
+use objc2_photos_ui::{
+    PHPickerConfiguration, PHPickerConfigurationAssetRepresentationMode, PHPickerFilter, PHPickerResult,
+};
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CGPoint, CGSize, CGRect};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo, CGDataProvider, CGImage,
@@ -440,6 +443,9 @@ impl PickRequest {
                 _ => unreachable!("This selection does not use the photo picker"),
             };
             config.setFilter(Some(&filter));
+            if matches!(self.kind(), PickKind::Image) {
+                config.setPreferredAssetRepresentationMode(PHPickerConfigurationAssetRepresentationMode::Current);
+            }
             config.setSelectionLimit(if self.multiple() {0} else {1});
         }
         config
@@ -552,33 +558,172 @@ impl PickRequest {
                 let _progress = unsafe {
                     provider.loadFileRepresentationForTypeIdentifier_completionHandler(&movie_id, &block)
                 };
-            } else if provider.hasItemConformingToTypeIdentifier(&image_id) {
+            } else if self.kind().image() {
                 let gather = gather.clone();
-                let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
-                    let item = if let Some(error) = unsafe {error.as_ref()} {
-                        log::warn!("Image provider failed: {error:?}");
-                        Err(format!("Could not load the image: {}", error.localizedDescription()))
-                    } else {
-                        let data = unsafe {data.as_ref()}.expect("Apple returned an image without data");
-                        DataPicker::image(data).map(Data::Image)
-                    };
+                PhotoLoad::start(provider, &image_id, move |item| {
                     let item = item.map_err(|error| match &name {
                         Some(name) => format!("{name}: {error}"),
                         None => error,
                     });
                     gather.lock().unwrap().done(i, item);
                 });
-                let _progress = unsafe {
-                    provider.loadDataRepresentationForTypeIdentifier_completionHandler(&image_id, &block)
-                };
             } else {
-                unreachable!("Apple returned media outside the configured picker filter");
+                gather.lock().unwrap().done(i, Err("Photos could not provide the selected item.".into()));
             }
         }
     }
 }
 
 enum PickFormat {Photo, Media, File}
+
+struct PhotoLoad {
+    provider: MainThreadBound<Retained<NSItemProvider>>,
+    file_types: Vec<String>,
+    done: Box<dyn Fn(Result<Data, String>) + Send + Sync>,
+}
+
+impl PhotoLoad {
+    fn file_types(registered: &NSArray<NSString>, image_id: &NSString) -> Vec<String> {
+        use objc2_uniform_type_identifiers::{
+            UTTypeJPEG, UTTypePNG, UTTypeHEIC, UTTypeHEIF, UTTypeGIF, UTTypeTIFF, UTTypeWebP,
+        };
+        // Type conformance lookup can be unavailable even for standard Photos formats.
+        let known = unsafe {[UTTypeJPEG, UTTypePNG, UTTypeHEIC, UTTypeHEIF, UTTypeGIF, UTTypeTIFF, UTTypeWebP]};
+        let mut types = Vec::new();
+        for id in registered.iter() {
+            if &*id == image_id {continue}
+            if known.iter().any(|ty| ty.identifier() == id) || UTType::typeWithIdentifier(&id)
+                .is_some_and(|ty| ty.conformsToType(unsafe {UTTypeImage})) {
+                let id = id.to_string();
+                if !types.contains(&id) {types.push(id);}
+            }
+        }
+        types
+    }
+
+    fn start(
+        provider: Retained<NSItemProvider>, image_id: &NSString,
+        done: impl Fn(Result<Data, String>) + Send + Sync + 'static,
+    ) {
+        let mut file_types = Self::file_types(&provider.registeredTypeIdentifiers(), image_id);
+        if file_types.is_empty() {
+            if !provider.hasItemConformingToTypeIdentifier(image_id) {
+                done(Err("Photos could not provide the selected image.".into()));
+                return;
+            }
+            file_types.push(image_id.to_string());
+        }
+        let mtm = MainThreadMarker::new().expect("Photo picker must start on the main thread");
+        let load = Arc::new(Self {
+            file_types,
+            provider: MainThreadBound::new(provider, mtm),
+            done: Box::new(done),
+        });
+        let next = load.clone();
+        let block = RcBlock::new(move |data: *mut NSData, error: *mut NSError| {
+            next.received(0, unsafe {data.as_ref()}, unsafe {error.as_ref()});
+        });
+        let _progress = unsafe {
+            load.provider.get(mtm).loadDataRepresentationForTypeIdentifier_completionHandler(image_id, &block)
+        };
+    }
+
+    fn load_file(self: &Arc<Self>, index: usize) {
+        let mtm = MainThreadMarker::new().unwrap();
+        let next = self.clone();
+        let block = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
+            // Photos removes the temporary file when this callback returns.
+            let (url, error) = unsafe {(url.as_ref(), error.as_ref())};
+            if let (Some(url), None) = (url, error) {
+                match NSData::dataWithContentsOfURL_options_error(url, NSDataReadingOptions::MappedIfSafe) {
+                    Ok(data) => next.received(index + 1, Some(&data), None),
+                    Err(error) => next.received(index + 1, None, Some(&error)),
+                }
+            } else {
+                next.received(index + 1, None, error);
+            }
+        });
+        let _progress = unsafe {
+            self.provider.get(mtm).loadFileRepresentationForTypeIdentifier_completionHandler(
+                &NSString::from_str(&self.file_types[index]), &block,
+            )
+        };
+    }
+
+    fn error_message(error: &NSError) -> String {
+        if &*error.domain() == unsafe {NSItemProviderErrorDomain}
+            && error.code() == NSItemProviderErrorCode::ItemUnavailableError.0 {
+            "This image is unavailable. Open it in Photos and try again.".into()
+        } else {
+            format!("Could not load the image: {}", error.localizedDescription())
+        }
+    }
+
+    // A failed representation only completes the selection if no formats remain.
+    fn result(
+        data: Option<&NSData>, error: Option<&NSError>, source: &str, can_retry: bool,
+    ) -> Option<Result<Data, String>> {
+        let item = if let Some(error) = error {
+            let causes = error.underlyingErrors().iter()
+                .map(|cause| format!("{} ({})", cause.domain(), cause.code())).collect::<Vec<_>>();
+            let level = if can_retry {log::Level::Debug} else {log::Level::Warn};
+            log::log!(level, "Image provider failed ({source}): {} ({}), causes: {causes:?}", error.domain(), error.code());
+            Err(Self::error_message(error))
+        } else if let Some(data) = data {
+            DataPicker::image(data).map(Data::Image)
+        } else {
+            Err("Photos returned no image data.".into())
+        };
+        if item.is_err() && can_retry {None} else {Some(item)}
+    }
+
+    fn received(self: &Arc<Self>, next: usize, data: Option<&NSData>, error: Option<&NSError>) {
+        let source = if next == 0 {"data"} else {&self.file_types[next - 1]};
+        if let Some(item) = Self::result(data, error, source, next < self.file_types.len()) {
+            (self.done)(item);
+        } else {
+            let load = self.clone();
+            DispatchQueue::main().exec_async(move || load.load_file(next));
+        }
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+    use crate::{Image, ImageFormat, Pixel};
+
+    #[test]
+    fn file_fallback_uses_only_distinct_image_formats_in_provider_order() {
+        let ids = ["public.image", "public.heic", "public.movie", "public.png", "public.heic"];
+        let registered = NSArray::from_retained_slice(&ids.map(NSString::from_str));
+        let formats = PhotoLoad::file_types(&registered, &unsafe {UTTypeImage}.identifier());
+        assert_eq!(formats, ["public.heic", "public.png"]);
+    }
+
+    #[test]
+    fn unavailable_image_retries_before_reporting_failure() {
+        let error = unsafe {NSError::errorWithDomain_code_userInfo(
+            NSItemProviderErrorDomain, NSItemProviderErrorCode::ItemUnavailableError.0, None,
+        )};
+        assert!(PhotoLoad::result(None, Some(&error), "data", true).is_none());
+        let message = PhotoLoad::result(None, Some(&error), "public.png", false).unwrap().unwrap_err();
+        assert!(message.contains("unavailable"));
+    }
+
+    #[test]
+    fn missing_or_invalid_data_retries_and_valid_data_completes_immediately() {
+        assert!(PhotoLoad::result(None, None, "data", true).is_none());
+        let invalid = NSData::with_bytes(b"invalid");
+        assert!(PhotoLoad::result(Some(&invalid), None, "data", true).is_none());
+        let image = Image::new((1, 1), vec![Pixel::default()]);
+        let mut bytes = Vec::new();
+        image.write(&mut bytes, ImageFormat::Png).unwrap();
+        let data = NSData::with_bytes(&bytes);
+        let result = PhotoLoad::result(Some(&data), None, "public.png", true);
+        assert!(matches!(result, Some(Ok(Data::Image(decoded))) if decoded == image));
+    }
+}
 
 struct PickLoad<F: FnOnce(Vec<Result<Data, String>>) + Send + 'static> {
     completion: Option<F>,
